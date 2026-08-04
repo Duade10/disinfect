@@ -1,0 +1,56 @@
+from pathlib import Path
+
+from disinfect.engine import evaluate
+from disinfect.models import PolicyTemplate
+
+
+def policy_for(path: Path, *, exists: bool = True) -> PolicyTemplate:
+    return PolicyTemplate.model_validate(
+        {
+            "apiVersion": "disinfect.dev/v1alpha1",
+            "kind": "PolicyTemplate",
+            "metadata": {"id": "local.test", "name": "Test", "version": "1.0.0"},
+            "defaults": {"mode": "audit", "severity": "high"},
+            "rules": [
+                {
+                    "id": "file.test",
+                    "title": "Test file state",
+                    "detect": {
+                        "all": [
+                            {
+                                "primitive": "file",
+                                "where": {"path": str(path), "exists": exists, "type": "file" if exists else "missing"},
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+    )
+
+
+def test_existing_file_produces_stable_finding(tmp_path: Path) -> None:
+    target = tmp_path / "payload"
+    target.write_text("demo", encoding="utf-8")
+    first = evaluate(policy_for(target))
+    second = evaluate(policy_for(target))
+    assert len(first) == 1
+    assert first[0].finding_id == second[0].finding_id
+    assert first[0].mode == "audit"
+
+
+def test_non_match_produces_no_finding(tmp_path: Path) -> None:
+    assert evaluate(policy_for(tmp_path / "missing")) == []
+
+
+def test_hash_condition(tmp_path: Path) -> None:
+    target = tmp_path / "payload"
+    target.write_text("demo", encoding="utf-8")
+    policy = policy_for(target)
+    detection = policy.rules[0].detect.all[0]
+    detection.primitive = "file.hash"
+    detection.where = {
+        "path": str(target),
+        "sha256.equals": "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea",
+    }
+    assert len(evaluate(policy)) == 1

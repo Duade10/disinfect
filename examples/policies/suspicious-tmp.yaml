@@ -1,0 +1,29 @@
+apiVersion: disinfect.dev/v1alpha1
+kind: PolicyTemplate
+metadata:
+  id: local.file.suspicious-tmp
+  name: Suspicious temporary payload
+  version: 0.1.0
+  description: Demonstrates audit-only matching of a known temporary path.
+  tags: [linux, file, example]
+defaults:
+  mode: audit
+  severity: high
+rules:
+  - id: file.tmp.disinfect-demo
+    title: Demonstration payload exists
+    detect:
+      all:
+        - primitive: file
+          where:
+            path: /tmp/disinfect-demo-payload
+            exists: true
+            type: file
+    response:
+      mode: audit
+      actions:
+        - type: file.quarantine
+          from: matched.files
+    safety:
+      maxActionsPerRun: 1
+      rollback: required

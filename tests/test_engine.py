@@ -19,7 +19,11 @@ def policy_for(path: Path, *, exists: bool = True) -> PolicyTemplate:
                         "all": [
                             {
                                 "primitive": "file",
-                                "where": {"path": str(path), "exists": exists, "type": "file" if exists else "missing"},
+                                "where": {
+                                    "path": str(path),
+                                    "exists": exists,
+                                    "type": "file" if exists else "missing",
+                                },
                             }
                         ]
                     },
@@ -54,3 +58,16 @@ def test_hash_condition(tmp_path: Path) -> None:
         "sha256.equals": "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea",
     }
     assert len(evaluate(policy)) == 1
+
+
+def test_content_match_retains_digest_but_not_sensitive_content(tmp_path: Path) -> None:
+    target = tmp_path / "payload"
+    target.write_text("secret-token malicious-marker", encoding="utf-8")
+    policy = policy_for(target)
+    detection = policy.rules[0].detect.all[0]
+    detection.where = {"path": str(target), "content.regex": "malicious-marker"}
+
+    finding = evaluate(policy)[0]
+
+    assert finding.evidence[0].content is None
+    assert finding.evidence[0].sha256 is not None

@@ -1,0 +1,11 @@
+apiVersion: disinfect.dev/v1alpha1
+kind: AgentConfiguration
+agent:
+  mode: audit
+policies:
+  directories:
+    - policies
+events:
+  backend: sqlite
+  database: state/disinfect.db
+  hashChain: true

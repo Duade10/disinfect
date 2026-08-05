@@ -42,3 +42,35 @@ rules:
     )
     with pytest.raises(PolicyLoadError, match="rule IDs must be unique"):
         load_policy(path)
+
+
+@pytest.mark.parametrize(
+    ("condition", "message"),
+    [
+        ("paths: []", "non-empty string list"),
+        ("exists: 1", "must be a boolean"),
+        ("sha256.equals: nope", "lowercase SHA-256 digest"),
+        ("content.regex: '[invalid'", "invalid 'content.regex'"),
+    ],
+)
+def test_malformed_conditions_fail_during_validation(
+    tmp_path: Path, condition: str, message: str
+) -> None:
+    path = tmp_path / "condition.yaml"
+    selector = condition if condition.startswith("paths") else f"path: /tmp/test, {condition}"
+    path.write_text(
+        f"""apiVersion: disinfect.dev/v1alpha1
+kind: PolicyTemplate
+metadata: {{id: local.condition, name: Condition, version: 1.0.0}}
+rules:
+  - id: file.condition
+    title: Condition
+    detect:
+      all:
+        - primitive: file
+          where: {{{selector}}}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(PolicyLoadError, match=message):
+        load_policy(path)

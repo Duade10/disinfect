@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -9,6 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+OperatingMode = Literal["audit", "approval", "enforce", "disabled"]
+Severity = Literal["info", "low", "medium", "high", "critical"]
 
 
 class Metadata(StrictModel):
@@ -20,8 +25,8 @@ class Metadata(StrictModel):
 
 
 class Defaults(StrictModel):
-    mode: Literal["audit", "approval", "enforce", "disabled"] = "audit"
-    severity: Literal["info", "low", "medium", "high", "critical"] = "medium"
+    mode: OperatingMode = "audit"
+    severity: Severity = "medium"
     onError: Literal["alert", "ignore"] = "alert"
 
 
@@ -47,13 +52,47 @@ class Detection(StrictModel):
         unknown = set(self.where) - supported
         if unknown:
             raise ValueError(f"unsupported condition(s): {', '.join(sorted(unknown))}")
-        has_path = isinstance(self.where.get("path"), str)
-        paths = self.where.get("paths")
-        has_paths = isinstance(paths, list) and bool(paths) and all(
-            isinstance(item, str) for item in paths
-        )
+        has_path = "path" in self.where
+        has_paths = "paths" in self.where
         if has_path == has_paths:
             raise ValueError("detection requires exactly one of 'path' or non-empty 'paths'")
+        if has_path and not isinstance(self.where["path"], str):
+            raise ValueError("'path' must be a string")
+        paths = self.where.get("paths")
+        if has_paths and not (
+            isinstance(paths, list) and bool(paths) and all(isinstance(item, str) for item in paths)
+        ):
+            raise ValueError("'paths' must be a non-empty string list")
+        if "exists" in self.where and not isinstance(self.where["exists"], bool):
+            raise ValueError("'exists' must be a boolean")
+        if "type" in self.where and self.where["type"] not in {
+            "file",
+            "directory",
+            "symlink",
+            "other",
+            "missing",
+        }:
+            raise ValueError("'type' is not a supported file type")
+        for key in ("owner", "group", "mode", "size"):
+            value = self.where.get(key)
+            if key in self.where and (
+                not isinstance(value, int) or isinstance(value, bool) or value < 0
+            ):
+                raise ValueError(f"'{key}' must be a non-negative integer")
+        for key in ("sha256.equals", "sha256.notEquals"):
+            value = self.where.get(key)
+            if key in self.where and (
+                not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            ):
+                raise ValueError(f"'{key}' must be a lowercase SHA-256 digest")
+        if "content.regex" in self.where:
+            value = self.where["content.regex"]
+            if not isinstance(value, str):
+                raise ValueError("'content.regex' must be a string")
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"invalid 'content.regex': {exc}") from exc
         return self
 
 
@@ -92,7 +131,7 @@ class Action(StrictModel):
 
 
 class Response(StrictModel):
-    mode: Literal["audit", "approval", "enforce", "disabled"] | None = None
+    mode: OperatingMode | None = None
     actions: list[Action] = Field(default_factory=list)
 
 
@@ -107,7 +146,7 @@ class Rule(StrictModel):
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]+$")
     title: str = Field(min_length=1)
     enabled: bool = True
-    severity: Literal["info", "low", "medium", "high", "critical"] | None = None
+    severity: Severity | None = None
     confidence: Literal["low", "medium", "high"] = "high"
     detect: DetectionGroup
     response: Response = Field(default_factory=Response)
@@ -148,8 +187,30 @@ class Finding(StrictModel):
     policy_version: str
     rule_id: str
     title: str
-    severity: Literal["info", "low", "medium", "high", "critical"]
+    severity: Severity
     confidence: Literal["low", "medium", "high"]
-    mode: Literal["audit", "approval", "enforce", "disabled"]
+    mode: OperatingMode
     evidence: list[FileFact]
     proposed_actions: list[Action]
+
+
+class AgentSettings(StrictModel):
+    mode: Literal["audit"] = "audit"
+
+
+class PolicySettings(StrictModel):
+    directories: list[str] = Field(default_factory=list)
+
+
+class EventSettings(StrictModel):
+    backend: Literal["sqlite"] = "sqlite"
+    database: str = "state/disinfect.db"
+    hashChain: Literal[True] = True
+
+
+class AgentConfiguration(StrictModel):
+    apiVersion: Literal["disinfect.dev/v1alpha1"]
+    kind: Literal["AgentConfiguration"]
+    agent: AgentSettings = Field(default_factory=AgentSettings)
+    policies: PolicySettings = Field(default_factory=PolicySettings)
+    events: EventSettings = Field(default_factory=EventSettings)

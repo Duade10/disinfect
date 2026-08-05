@@ -9,8 +9,12 @@ from pathlib import Path
 
 from .models import FileFact
 
+MAX_CONTENT_BYTES = 1024 * 1024
 
-def collect_file(path: str, *, include_hash: bool = False, include_content: bool = False) -> FileFact:
+
+def collect_file(
+    path: str, *, include_hash: bool = False, include_content: bool = False
+) -> FileFact:
     target = Path(path)
     try:
         metadata = target.lstat()
@@ -32,11 +36,17 @@ def collect_file(path: str, *, include_hash: bool = False, include_content: bool
     error = None
     if kind == "file" and (include_hash or include_content):
         try:
-            data = target.read_bytes()
             if include_hash:
-                digest = hashlib.sha256(data).hexdigest()
+                hasher = hashlib.sha256()
+                with target.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        hasher.update(chunk)
+                digest = hasher.hexdigest()
             if include_content:
-                content = data.decode("utf-8", errors="replace")
+                if metadata.st_size > MAX_CONTENT_BYTES:
+                    error = f"content exceeds collection limit of {MAX_CONTENT_BYTES} bytes"
+                else:
+                    content = target.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             error = str(exc)
 

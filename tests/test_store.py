@@ -1,0 +1,101 @@
+from pathlib import Path
+
+from disinfect.models import PolicyTemplate
+from disinfect.scanner import run_scan
+from disinfect.store import StateStore
+
+
+def policy_for(path: Path, policy_id: str = "local.lifecycle") -> PolicyTemplate:
+    return PolicyTemplate.model_validate(
+        {
+            "apiVersion": "disinfect.dev/v1alpha1",
+            "kind": "PolicyTemplate",
+            "metadata": {"id": policy_id, "name": "Lifecycle", "version": "1.0.0"},
+            "defaults": {"mode": "audit", "severity": "high"},
+            "rules": [
+                {
+                    "id": "file.present",
+                    "title": "File is present",
+                    "detect": {
+                        "all": [
+                            {
+                                "primitive": "file",
+                                "where": {"path": str(path), "exists": True, "type": "file"},
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+    )
+
+
+def test_finding_lifecycle_and_event_chain(tmp_path: Path) -> None:
+    target = tmp_path / "payload"
+    target.write_text("demo", encoding="utf-8")
+    database = tmp_path / "state.db"
+    policy = policy_for(target)
+
+    with StateStore(database) as store:
+        _, first, transitions = run_scan(store, [policy])
+        finding_id = first[0].finding_id
+        assert transitions == {"opened": 1, "updated": 0, "reopened": 0, "resolved": 0}
+
+        _, _, transitions = run_scan(store, [policy])
+        assert transitions["updated"] == 1
+
+        target.unlink()
+        _, findings, transitions = run_scan(store, [policy])
+        assert findings == []
+        assert transitions["resolved"] == 1
+        assert store.get_finding(finding_id)["status"] == "resolved"
+
+        target.write_text("returned", encoding="utf-8")
+        _, reopened, transitions = run_scan(store, [policy])
+        assert reopened[0].finding_id == finding_id
+        assert transitions["reopened"] == 1
+        assert store.get_finding(finding_id)["status"] == "open"
+
+        valid, count = store.verify_event_chain()
+        assert valid
+        assert count == 12
+
+
+def test_partial_scan_does_not_resolve_other_policy_findings(tmp_path: Path) -> None:
+    first_target = tmp_path / "first"
+    second_target = tmp_path / "second"
+    first_target.touch()
+    second_target.touch()
+    first_policy = policy_for(first_target, "local.first")
+    second_policy = policy_for(second_target, "local.second")
+
+    with StateStore(tmp_path / "state.db") as store:
+        run_scan(store, [first_policy, second_policy])
+        second_target.unlink()
+        run_scan(store, [first_policy])
+
+        findings = store.list_findings(status="open")
+        assert {item["policy_id"] for item in findings} == {"local.first", "local.second"}
+
+
+def test_tampered_event_chain_is_detected(tmp_path: Path) -> None:
+    target = tmp_path / "payload"
+    target.touch()
+    with StateStore(tmp_path / "state.db") as store:
+        run_scan(store, [policy_for(target)])
+        store.connection.execute(
+            "UPDATE events SET payload_json = ? WHERE sequence = 1", ('{"tampered": true}',)
+        )
+        store.connection.commit()
+        valid, verified_count = store.verify_event_chain()
+
+    assert not valid
+    assert verified_count == 0
+
+
+def test_state_database_is_owner_only(tmp_path: Path) -> None:
+    database = tmp_path / "state" / "disinfect.db"
+    with StateStore(database):
+        pass
+
+    assert database.stat().st_mode & 0o777 == 0o600

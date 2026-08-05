@@ -36,3 +36,29 @@ def policy_digest(policy: PolicyTemplate) -> str:
         separators=(",", ":"),
     ).encode()
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def discover_policy_files(directories: list[Path]) -> list[Path]:
+    files: set[Path] = set()
+    for directory in directories:
+        if not directory.exists():
+            raise PolicyLoadError(f"policy directory not found: {directory}")
+        if not directory.is_dir():
+            raise PolicyLoadError(f"policy path is not a directory: {directory}")
+        for pattern in ("*.yaml", "*.yml"):
+            files.update(path for path in directory.rglob(pattern) if path.is_file())
+    return sorted(files)
+
+
+def load_policies(paths: list[Path]) -> list[PolicyTemplate]:
+    policies = [load_policy(path) for path in sorted(set(paths))]
+    seen: dict[str, str] = {}
+    for policy in policies:
+        previous = seen.get(policy.metadata.id)
+        if previous is not None:
+            raise PolicyLoadError(
+                f"duplicate policy ID {policy.metadata.id!r}: versions {previous} and "
+                f"{policy.metadata.version}"
+            )
+        seen[policy.metadata.id] = policy.metadata.version
+    return sorted(policies, key=lambda item: (item.metadata.id, item.metadata.version))

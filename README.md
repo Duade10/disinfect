@@ -2,6 +2,9 @@
 
 Policy-driven Linux incident containment. Detect. Contain. Repair.
 
+Disinfect monitors your Linux server for malware and unwanted changes, then
+helps you contain and clean them up safely.
+
 Disinfect is an audit-only Linux security tool that validates strict YAML
 policies, discovers configured policy directories, collects file facts,
 evaluates policies deterministically, and persists finding lifecycles and

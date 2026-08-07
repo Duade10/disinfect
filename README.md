@@ -2,8 +2,7 @@
 
 Policy-driven Linux incident containment. Detect. Contain. Repair.
 
-This repository contains the audit-only foundation from the
-[project specification](DISINFECT_PROJECT_SPEC.md). It validates strict YAML
+Disinfect is an audit-only Linux security tool that validates strict YAML
 policies, discovers configured policy directories, collects file facts,
 evaluates policies deterministically, and persists finding lifecycles and
 hash-chained events in SQLite. It does not modify monitored resources.

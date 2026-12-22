@@ -1,0 +1,9 @@
+[Unit]
+Description=Disinfect policy scan
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/disinfect scan --config %h/.config/disinfect/config.yaml
+SuccessExitStatus=1
+NoNewPrivileges=yes
+UMask=0077

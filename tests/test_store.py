@@ -99,3 +99,22 @@ def test_state_database_is_owner_only(tmp_path: Path) -> None:
         pass
 
     assert database.stat().st_mode & 0o777 == 0o600
+
+
+def test_collection_failure_does_not_resolve_findings(tmp_path: Path) -> None:
+    import pytest
+
+    from disinfect.collector import MAX_CONTENT_BYTES
+
+    target = tmp_path / "test.txt"
+    target.write_text("marker")
+    policy = policy_for(target)
+    policy.rules[0].detect.all[0].where["content.regex"] = "marker"
+    with StateStore(tmp_path / "state.db") as store:
+        run_scan(store, [policy])
+        target.write_bytes(b"x" * (MAX_CONTENT_BYTES + 1))
+        with pytest.raises(OSError, match="content exceeds"):
+            run_scan(store, [policy])
+        assert store.list_findings()[0]["status"] == "open"
+        assert store.list_events()[-1]["type"] == "scan.failed"
+        assert store.verify_event_chain()[0]

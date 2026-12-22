@@ -17,6 +17,10 @@ from .models import Finding
 SCHEMA_VERSION = 1
 
 
+class StateError(ValueError):
+    """Invalid database state or concurrent action."""
+
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -30,12 +34,24 @@ class StateStore(AbstractContextManager["StateStore"]):
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA journal_mode = WAL")
-        self._migrate()
+        try:
+            self._migrate()
+        except Exception:
+            self.connection.close()
+            raise
 
     def __exit__(self, *args: object) -> None:
         self.connection.close()
 
     def _migrate(self) -> None:
+        if self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
+        ).fetchone():
+            version = self.connection.execute(
+                "SELECT value FROM metadata WHERE key = 'schema_version'"
+            ).fetchone()
+            if version is None or version["value"] != str(SCHEMA_VERSION):
+                raise StateError(f"unsupported database schema; expected {SCHEMA_VERSION}")
         self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS metadata (
@@ -68,6 +84,15 @@ class StateStore(AbstractContextManager["StateStore"]):
                 actions_json TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS findings_status_idx ON findings(status, severity);
+            CREATE TABLE IF NOT EXISTS quarantines (
+                id TEXT PRIMARY KEY,
+                finding_id TEXT NOT NULL REFERENCES findings(finding_id),
+                path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                repair_sha256 TEXT
+            );
             CREATE TABLE IF NOT EXISTS events (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_id TEXT NOT NULL UNIQUE,
@@ -79,19 +104,67 @@ class StateStore(AbstractContextManager["StateStore"]):
             );
             """
         )
-        version = self.connection.execute(
-            "SELECT value FROM metadata WHERE key = 'schema_version'"
-        ).fetchone()
-        if version is None:
-            self.connection.execute(
-                "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
-        elif int(version["value"]) != SCHEMA_VERSION:
-            raise RuntimeError(
-                f"unsupported database schema {version['value']}; expected {SCHEMA_VERSION}"
-            )
+        self.connection.execute(
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
         self.connection.commit()
+
+    def list_quarantines(self) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.connection.execute(
+                "SELECT * FROM quarantines ORDER BY updated_at DESC, id"
+            )
+        ]
+
+    def get_quarantine(self, item_id: str) -> dict[str, Any]:
+        row = self.connection.execute(
+            "SELECT * FROM quarantines WHERE id = ?", (item_id,)
+        ).fetchone()
+        if row is None:
+            raise StateError(f"quarantine not found: {item_id}")
+        return dict(row)
+
+    def begin_quarantine(self, finding_id: str, path: str, digest: str) -> str:
+        item_id = f"Q-{uuid4().hex}"
+        now = utc_now()
+        with self.connection:
+            self.connection.execute(
+                """INSERT INTO quarantines(id, finding_id, path, sha256, status, updated_at)
+                   VALUES (?, ?, ?, ?, 'moving', ?)""",
+                (item_id, finding_id, path, digest, now),
+            )
+            self.append_event(
+                "quarantine.moving",
+                {"id": item_id, "finding_id": finding_id, "path": path, "sha256": digest},
+                time=now,
+            )
+        return item_id
+
+    def transition_quarantine(
+        self,
+        item_id: str,
+        expected: str,
+        status: str,
+        *,
+        error: str | None = None,
+        repair_sha256: str | None = None,
+    ) -> None:
+        now = utc_now()
+        with self.connection:
+            result = self.connection.execute(
+                """UPDATE quarantines SET status=?, updated_at=?, repair_sha256=?
+                   WHERE id=? AND status=?""",
+                (status, now, repair_sha256, item_id, expected),
+            )
+            if result.rowcount != 1:
+                raise StateError(f"{item_id} is not {expected}")
+            self.append_event(
+                "quarantine.failed" if error else f"quarantine.{status}",
+                {"id": item_id, "status": status, "error": error, "repair_sha256": repair_sha256},
+                time=now,
+            )
 
     def _last_event_hash(self) -> str | None:
         row = self.connection.execute(
@@ -151,6 +224,7 @@ class StateStore(AbstractContextManager["StateStore"]):
         counts = {"opened": 0, "updated": 0, "reopened": 0, "resolved": 0}
         active_ids = {finding.finding_id for finding in findings}
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             for finding in findings:
                 existing = self.connection.execute(
                     "SELECT * FROM findings WHERE finding_id = ?", (finding.finding_id,)
@@ -326,8 +400,12 @@ class StateStore(AbstractContextManager["StateStore"]):
         count = 0
         for row in self.connection.execute("SELECT * FROM events ORDER BY sequence"):
             event = dict(row)
-            event.pop("sequence")
-            event["payload"] = json.loads(event.pop("payload_json"))
+            if event.pop("sequence") != count + 1:
+                return False, count
+            try:
+                event["payload"] = json.loads(event.pop("payload_json"))
+            except (ValueError, TypeError):
+                return False, count
             event["schema_version"] = "1.0"
             if event["previous_event_hash"] != previous or not verify_event(event):
                 return False, count

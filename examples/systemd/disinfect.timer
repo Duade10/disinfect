@@ -1,0 +1,10 @@
+[Unit]
+Description=Scan configured files with Disinfect every five minutes
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

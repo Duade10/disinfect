@@ -1,0 +1,27 @@
+apiVersion: disinfect.dev/v1alpha1
+kind: PolicyTemplate
+metadata:
+  id: local.known-file
+  name: Known file in an upload directory
+  version: 1.0.0
+defaults:
+  mode: enforce
+  severity: high
+rules:
+  - id: file.known-digest
+    title: File matches the configured SHA-256
+    detect:
+      all:
+        - primitive: file.hash
+          where:
+            path: /srv/uploads/*
+            type: file
+            # Harmless demo digest of the six bytes "sample". Replace before use.
+            sha256.equals: af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf
+    response:
+      actions:
+        - type: file.quarantine
+          from: matched.files
+    safety:
+      maxActionsPerRun: 3
+      rollback: required

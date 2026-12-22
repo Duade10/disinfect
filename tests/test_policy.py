@@ -74,3 +74,10 @@ rules:
     )
     with pytest.raises(PolicyLoadError, match=message):
         load_policy(path)
+
+
+def test_duplicate_yaml_keys_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text("defaults: {mode: audit, mode: enforce}\n")
+    with pytest.raises(PolicyLoadError, match="duplicate key"):
+        load_policy(path)

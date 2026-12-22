@@ -1,0 +1,27 @@
+apiVersion: disinfect.dev/v1alpha1
+kind: PolicyTemplate
+metadata:
+  id: local.unexpected-script
+  name: Unexpected server-side scripts in a data-only directory
+  version: 1.0.0
+defaults:
+  mode: approval
+  severity: high
+rules:
+  - id: script.php-upload
+    title: Review an unexpected PHP file
+    detect:
+      any:
+        - primitive: file
+          where:
+            paths: ["/srv/uploads/*.php", "/srv/uploads/*.phtml"]
+            type: file
+    response:
+      actions:
+        - type: file.quarantine
+          from: matched.files
+    safety:
+      requireApproval: true
+      maxActionsPerRun: 5
+      rollback: required
+      protectedPaths: [/srv/uploads/index.php]

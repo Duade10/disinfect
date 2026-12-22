@@ -1,15 +1,19 @@
-"""Deterministic audit-only evaluator."""
+"""Deterministic evaluator. Responses are executed separately."""
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import hashlib
 import json
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 from .collector import canonical_path, collect_file
 from .models import Detection, FileFact, Finding, OperatingMode, PolicyTemplate, Rule
+from .policy import policy_digest
 
 
 class UnsupportedCondition(ValueError):
@@ -29,24 +33,6 @@ def _paths(where: dict[str, Any]) -> list[str]:
 
 
 def _match(fact: FileFact, where: dict[str, Any]) -> bool:
-    supported = {
-        "path",
-        "paths",
-        "exists",
-        "type",
-        "owner",
-        "group",
-        "mode",
-        "size",
-        "sha256.equals",
-        "sha256.notEquals",
-        "content.regex",
-    }
-    unknown = set(where) - supported
-    if unknown:
-        raise UnsupportedCondition(f"unsupported condition(s): {', '.join(sorted(unknown))}")
-    if fact.error is not None:
-        return False
     checks: list[bool] = []
     for key, expected in where.items():
         if key in {"path", "paths"}:
@@ -54,47 +40,79 @@ def _match(fact: FileFact, where: dict[str, Any]) -> bool:
         if key == "sha256.equals":
             checks.append(fact.sha256 == expected)
         elif key == "sha256.notEquals":
-            checks.append(fact.sha256 != expected)
+            checks.append(fact.sha256 is not None and fact.sha256 != expected)
         elif key == "content.regex":
             checks.append(
                 fact.content is not None and re.search(str(expected), fact.content) is not None
             )
         else:
             checks.append(getattr(fact, key) == expected)
-    return all(checks)
+    return all(checks) if checks else fact.exists
 
 
-def evaluate_detection(detection: Detection) -> tuple[bool, list[FileFact]]:
+def _expand(pattern: str) -> list[str]:
+    """Expand each path component without swallowing directory read failures."""
+    canonical = canonical_path(pattern)
+    if not glob.has_magic(canonical):
+        return [canonical]
+    path = Path(canonical)
+    parents = [path.anchor]
+    for part in path.parts[1:]:
+        if not glob.has_magic(part):
+            parents = [os.path.join(parent, part) for parent in parents]
+            continue
+        matches = []
+        for parent in parents:
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if fnmatch.fnmatchcase(entry.name, part):
+                            matches.append(entry.path)
+                            if len(matches) > 1000:
+                                raise UnsupportedCondition("at most 1,000 paths per detection")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+        parents = matches
+    return parents
+
+
+def evaluate_detection(
+    detection: Detection, *, hash_evidence: bool = False
+) -> tuple[bool, list[FileFact]]:
     where = detection.where
-    wants_hash = detection.primitive == "file.hash" or any(
-        key.startswith("sha256.") for key in where
+    wants_hash = (
+        hash_evidence
+        or detection.primitive == "file.hash"
+        or any(key.startswith("sha256.") for key in where)
     )
-    wants_content = "content.regex" in where
     expanded_paths: set[str] = set()
     for path in _paths(where):
-        canonical = canonical_path(path)
-        matches = glob.glob(canonical, include_hidden=True) if glob.has_magic(canonical) else []
-        expanded_paths.update(matches or [canonical])
-    if len(expanded_paths) > 1_000:
-        raise UnsupportedCondition("a detection may collect at most 1,000 paths")
-    facts = [
-        collect_file(
-            path,
-            include_hash=wants_hash or wants_content,
-            include_content=wants_content,
-        )
-        for path in sorted(expanded_paths)
-    ]
-    matching = [fact.model_copy(update={"content": None}) for fact in facts if _match(fact, where)]
+        expanded_paths.update(_expand(path))
+        if len(expanded_paths) > 1000:
+            raise UnsupportedCondition("at most 1,000 paths per detection")
+    matching = []
+    for path in sorted(expanded_paths):
+        fact = collect_file(path, include_hash=wants_hash, include_content="content.regex" in where)
+        if fact.error:
+            raise OSError(f"{path}: {fact.error}")
+        if _match(fact, where):
+            matching.append(fact.model_copy(update={"content": None}))
     return bool(matching), matching
 
 
-def _finding_id(policy: PolicyTemplate, rule: Rule, evidence: list[FileFact]) -> str:
+def _finding_id(
+    policy: PolicyTemplate, rule: Rule, evidence: list[FileFact], mode: OperatingMode
+) -> str:
     identity = {
         "policy": policy.metadata.id,
         "rule": rule.id,
         "resources": sorted(fact.path for fact in evidence),
     }
+    if mode == "approval" and rule.response.actions:
+        # A scheduled rescan must not transfer a pending approval to new bytes
+        # at the same path or to a revised policy with the same version.
+        identity["policy_digest"] = policy_digest(policy)
+        identity["evidence"] = [fact.model_dump(mode="json") for fact in evidence]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
     return f"F-{digest}"
 
@@ -102,20 +120,15 @@ def _finding_id(policy: PolicyTemplate, rule: Rule, evidence: list[FileFact]) ->
 def evaluate(policy: PolicyTemplate, *, global_mode: OperatingMode = "audit") -> list[Finding]:
     findings: list[Finding] = []
     for rule in sorted(policy.rules, key=lambda item: item.id):
-        requested_mode = rule.response.mode or policy.defaults.mode
-        mode_rank = {"audit": 0, "approval": 1, "enforce": 2}
-        if "disabled" in {global_mode, policy.defaults.mode, requested_mode}:
-            mode = "disabled"
-        else:
-            mode = min(
-                (global_mode, policy.defaults.mode, requested_mode),
-                key=lambda item: mode_rank.get(item, -1),
-            )
+        mode = rule.effective_mode(policy.defaults.mode, global_mode)
         if not rule.enabled or mode == "disabled":
             continue
         detections = rule.detect.all if rule.detect.all is not None else rule.detect.any
         assert detections is not None
-        results = [evaluate_detection(detection) for detection in detections]
+        hash_evidence = mode in {"approval", "enforce"} and bool(rule.response.actions)
+        results = [
+            evaluate_detection(detection, hash_evidence=hash_evidence) for detection in detections
+        ]
         matched = (
             all(result[0] for result in results)
             if rule.detect.all is not None
@@ -129,7 +142,7 @@ def evaluate(policy: PolicyTemplate, *, global_mode: OperatingMode = "audit") ->
         evidence = [evidence_by_path[path] for path in sorted(evidence_by_path)]
         findings.append(
             Finding(
-                finding_id=_finding_id(policy, rule, evidence),
+                finding_id=_finding_id(policy, rule, evidence, mode),
                 policy_id=policy.metadata.id,
                 policy_version=policy.metadata.version,
                 rule_id=rule.id,

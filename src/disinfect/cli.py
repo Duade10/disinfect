@@ -1,4 +1,4 @@
-"""Command-line interface for durable audit-only scans."""
+"""Command-line interface for Linux file detection and response."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .config import (
     DEFAULT_CONFIG_PATH,
     ConfigurationError,
@@ -25,8 +26,9 @@ from .policy import (
     load_policy,
     policy_digest,
 )
+from .response import Responder, ResponseError
 from .scanner import run_scan
-from .store import StateStore
+from .store import StateError, StateStore, utc_now
 
 
 def _json(value: Any) -> None:
@@ -40,15 +42,22 @@ def _policy_validate(path: Path) -> int:
     return 0
 
 
-def _init(config_path: Path, state_directory: Path, force: bool) -> int:
-    write_default_config(config_path, state_directory, force=force)
+def _init(args: argparse.Namespace) -> int:
+    config_path = args.config
+    write_default_config(
+        config_path,
+        args.state_dir,
+        force=args.force,
+        mode=args.mode,
+        allowed_directories=args.allow_dir,
+    )
     config = load_config(config_path)
     with StateStore(database_path(config_path, config)):
         pass
     print(f"configuration: {config_path.resolve()}")
     print(f"policy directory: {policy_directories(config_path, config)[0]}")
     print(f"state database: {database_path(config_path, config)}")
-    print("mode: audit")
+    print(f"mode: {config.agent.mode}")
     return 0
 
 
@@ -62,14 +71,36 @@ def _require_database(path: Path) -> None:
         raise ConfigurationError(f"state database not found: {path}; run 'disinfect init'")
 
 
+def _policies(paths: list[Path]):
+    if not paths:
+        raise PolicyLoadError("no policy files found")
+    return load_policies(paths)
+
+
 def _scan(args: argparse.Namespace) -> int:
     config, state_database = _configured(args)
     paths = args.policy or discover_policy_files(policy_directories(args.config, config))
-    if not paths:
-        raise PolicyLoadError("no policy files found")
-    policies = load_policies(paths)
+    policies = _policies(paths)
+    mode = "audit" if args.audit or args.policy else config.agent.mode
+    quarantined = []
+    response_error = None
     with StateStore(state_database) as store:
-        scan_id, findings, transitions = run_scan(store, policies, global_mode=config.agent.mode)
+        scan_id, findings, transitions = run_scan(store, policies, global_mode=mode)
+        automatic = [f for f in findings if f.mode == "enforce" and f.proposed_actions]
+        if automatic:
+            try:
+                quarantined.extend(
+                    Responder(store, config, args.config).quarantine(automatic, policies)
+                )
+            except (ResponseError, StateError, OSError) as exc:
+                response_error = str(exc)
+                with store.connection:
+                    store.append_event(
+                        "response.failed",
+                        {"scan_id": scan_id, "error": response_error},
+                        time=utc_now(),
+                    )
+                print(f"error: {exc}; check quarantine list for completed actions", file=sys.stderr)
     if args.format == "json":
         _json(
             {
@@ -77,17 +108,26 @@ def _scan(args: argparse.Namespace) -> int:
                 "policies": [policy.metadata.id for policy in policies],
                 "findings": [item.model_dump(by_alias=True, mode="json") for item in findings],
                 "transitions": transitions,
+                "mode": mode,
+                "quarantined": quarantined,
+                "response_error": response_error,
             }
         )
     else:
-        print(f"Scan: {scan_id}  policies={len(policies)}  mode={config.agent.mode}")
+        print(f"Scan: {scan_id}  policies={len(policies)}  mode={mode}")
         for finding in findings:
             resources = ", ".join(item.path for item in finding.evidence)
             print(f"{finding.severity.upper():8} {finding.policy_id}/{finding.rule_id}")
-            print(f"         {finding.title}")
+            print(f"         {finding.title}  {finding.finding_id}  mode={finding.mode}")
             print(f"         evidence: {resources}")
         transition_text = " ".join(f"{key}={value}" for key, value in transitions.items())
-        print(f"{len(findings)} finding(s); {transition_text}; no changes made")
+        print(f"{len(findings)} finding(s); {transition_text}")
+        for item_id in quarantined:
+            print(f"quarantined: {item_id}")
+        if not automatic:
+            print("no changes made")
+    if response_error:
+        return 2
     return 1 if findings else 0
 
 
@@ -135,6 +175,32 @@ def _events_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _respond(args: argparse.Namespace) -> int:
+    config, state_database = _configured(args)
+    _require_database(state_database)
+    with StateStore(state_database) as store:
+        if args.command == "quarantine" and args.action == "list":
+            records = store.list_quarantines()
+            if args.format == "json":
+                _json(records)
+            else:
+                for item in records:
+                    print(f"{item['id']}  {item['status']:12}  {item['path']}")
+                print(f"{len(records)} record(s)")
+            return 0
+        responder = Responder(store, config, args.config)
+        if args.command == "repair":
+            path = responder.recover(args.id, source=args.source, sha256=args.sha256)
+            print(f"repaired: {path}")
+        elif args.action == "restore":
+            print(f"restored: {responder.recover(args.id)}")
+        else:
+            policies = _policies(discover_policy_files(policy_directories(args.config, config)))
+            for item_id in responder.approve(args.finding_id, policies):
+                print(f"quarantined: {item_id}")
+    return 0
+
+
 def _doctor(args: argparse.Namespace) -> int:
     config, state_database = _configured(args)
     checks: list[tuple[str, bool, str]] = []
@@ -142,10 +208,28 @@ def _doctor(args: argparse.Namespace) -> int:
     checks.append(("configuration", True, str(args.config.resolve())))
     for directory in directories:
         checks.append(("policy directory", directory.is_dir(), str(directory)))
+    try:
+        policies = _policies(discover_policy_files(directories))
+        checks.append(("policies", True, f"{len(policies)} valid, agent mode={config.agent.mode}"))
+    except PolicyLoadError as exc:
+        checks.append(("policies", False, str(exc)))
+    if config.agent.mode != "audit":
+        for directory in config.containment.allowedDirectories:
+            target = Path(directory)
+            allowed = target.is_dir() and target.resolve() == target
+            if allowed and state_database.is_file():
+                allowed = target.stat().st_dev == state_database.stat().st_dev
+            checks.append(("containment directory on state filesystem", allowed, directory))
     checks.append(("state database", state_database.is_file(), str(state_database)))
     if state_database.is_file():
         with StateStore(state_database) as store:
             valid, count = store.verify_event_chain()
+            pending = [
+                q["id"]
+                for q in store.list_quarantines()
+                if q["status"] in {"moving", "restoring", "repairing"}
+            ]
+            checks.append(("unfinished actions", not pending, ", ".join(pending) or "none"))
         checks.append(("event chain", valid, f"{count} event(s) verified"))
     for name, passed, detail in checks:
         print(f"{'OK' if passed else 'FAIL':4} {name}: {detail}")
@@ -158,11 +242,19 @@ def _add_config_argument(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="disinfect")
+    parser.add_argument("--version", action="version", version=f"disinfect {__version__}")
     subcommands = parser.add_subparsers(dest="command", required=True)
 
-    init = subcommands.add_parser("init", help="create an audit-only configuration")
+    init = subcommands.add_parser("init", help="create a configuration (default: audit)")
     init.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     init.add_argument("--state-dir", type=Path, default=Path("/var/lib/disinfect"))
+    init.add_argument("--mode", choices=("audit", "approval", "enforce"), default="audit")
+    init.add_argument(
+        "--allow-dir",
+        type=Path,
+        action="append",
+        help="allow responses to direct children of this directory (repeatable)",
+    )
     init.add_argument("--force", action="store_true")
 
     policy = subcommands.add_parser("policy")
@@ -172,7 +264,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = subcommands.add_parser("scan", help="evaluate configured policies")
     _add_config_argument(scan)
-    scan.add_argument("--policy", type=Path, action="append")
+    scan.add_argument(
+        "--policy", type=Path, action="append", help="audit an explicit policy (repeatable)"
+    )
+    scan.add_argument(
+        "--audit", action="store_true", help="suppress active responses for this scan"
+    )
     scan.add_argument("--format", choices=("table", "json"), default="table")
 
     findings = subcommands.add_parser("findings")
@@ -189,9 +286,28 @@ def build_parser() -> argparse.ArgumentParser:
     event_commands = events.add_subparsers(dest="event_command", required=True)
     event_list = event_commands.add_parser("list")
     _add_config_argument(event_list)
-    event_list.add_argument("--limit", type=int, choices=range(1, 1001), default=50)
+    event_list.add_argument(
+        "--limit", type=int, choices=range(1, 1001), metavar="1..1000", default=50
+    )
     event_list.add_argument("--format", choices=("table", "json"), default="table")
 
+    quarantine = subcommands.add_parser("quarantine", help="manage isolated files")
+    actions = quarantine.add_subparsers(dest="action", required=True)
+    listing = actions.add_parser("list", help="show quarantine history and IDs")
+    _add_config_argument(listing)
+    listing.add_argument("--format", choices=("table", "json"), default="table")
+    approve = actions.add_parser("apply", help="approve quarantine for an open finding")
+    _add_config_argument(approve)
+    approve.add_argument("finding_id")
+    restore = actions.add_parser("restore", help="return a false positive to its original path")
+    _add_config_argument(restore)
+    restore.add_argument("id", metavar="QUARANTINE_ID")
+
+    repair = subcommands.add_parser("repair", help="install a verified clean replacement")
+    _add_config_argument(repair)
+    repair.add_argument("id", metavar="QUARANTINE_ID")
+    repair.add_argument("--source", type=Path, required=True)
+    repair.add_argument("--sha256", required=True, help="trusted SHA-256 of the clean file")
     doctor = subcommands.add_parser("doctor")
     _add_config_argument(doctor)
     return parser
@@ -201,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "init":
-            return _init(args.config, args.state_dir, args.force)
+            return _init(args)
         if args.command == "policy" and args.policy_command == "validate":
             return _policy_validate(args.path)
         if args.command == "scan":
@@ -212,12 +328,17 @@ def main(argv: list[str] | None = None) -> int:
             return _findings_show(args)
         if args.command == "events" and args.event_command == "list":
             return _events_list(args)
+        if args.command in {"quarantine", "repair"}:
+            return _respond(args)
         if args.command == "doctor":
             return _doctor(args)
     except (
         ConfigurationError,
         PolicyLoadError,
         UnsupportedCondition,
+        ResponseError,
+        StateError,
+        json.JSONDecodeError,
         OSError,
         sqlite3.Error,
     ) as exc:

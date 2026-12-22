@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import yaml
 from pydantic import ValidationError
 
 from .models import PolicyTemplate
+from .yaml_loader import read_yaml
 
 
 class PolicyLoadError(ValueError):
@@ -18,15 +20,15 @@ class PolicyLoadError(ValueError):
 
 def load_policy(path: Path) -> PolicyTemplate:
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        raw = read_yaml(path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise PolicyLoadError(f"cannot read policy {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise PolicyLoadError(f"policy {path} must contain a YAML mapping")
     try:
         return PolicyTemplate.model_validate(raw)
     except ValidationError as exc:
-        raise PolicyLoadError(str(exc)) from exc
+        raise PolicyLoadError(f"{path}: {exc}") from exc
 
 
 def policy_digest(policy: PolicyTemplate) -> str:
@@ -39,14 +41,22 @@ def policy_digest(policy: PolicyTemplate) -> str:
 
 
 def discover_policy_files(directories: list[Path]) -> list[Path]:
+    def fail(error: OSError) -> None:
+        raise PolicyLoadError(f"cannot traverse policy directory: {error}") from error
+
     files: set[Path] = set()
     for directory in directories:
         if not directory.exists():
             raise PolicyLoadError(f"policy directory not found: {directory}")
         if not directory.is_dir():
             raise PolicyLoadError(f"policy path is not a directory: {directory}")
-        for pattern in ("*.yaml", "*.yml"):
-            files.update(path for path in directory.rglob(pattern) if path.is_file())
+        for root, _, names in os.walk(directory, onerror=fail):
+            for name in names:
+                if name.endswith((".yaml", ".yml")):
+                    path = Path(root) / name
+                    if path.is_symlink() or not path.is_file():
+                        raise PolicyLoadError(f"expected a regular policy file: {path}")
+                    files.add(path)
     return sorted(files)
 
 

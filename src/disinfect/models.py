@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 OperatingMode = Literal["audit", "approval", "enforce", "disabled"]
@@ -63,15 +65,18 @@ class Detection(StrictModel):
             isinstance(paths, list) and bool(paths) and all(isinstance(item, str) for item in paths)
         ):
             raise ValueError("'paths' must be a non-empty string list")
+        for path in paths if has_paths else [self.where["path"]]:
+            if not path.strip() or "\x00" in path:
+                raise ValueError("paths must be non-empty and contain no NUL bytes")
         if "exists" in self.where and not isinstance(self.where["exists"], bool):
             raise ValueError("'exists' must be a boolean")
-        if "type" in self.where and self.where["type"] not in {
+        if "type" in self.where and self.where["type"] not in (
             "file",
             "directory",
             "symlink",
             "other",
             "missing",
-        }:
+        ):
             raise ValueError("'type' is not a supported file type")
         for key in ("owner", "group", "mode", "size"):
             value = self.where.get(key)
@@ -91,7 +96,7 @@ class Detection(StrictModel):
                 raise ValueError("'content.regex' must be a string")
             try:
                 re.compile(value)
-            except re.error as exc:
+            except (re.error, OverflowError) as exc:
                 raise ValueError(f"invalid 'content.regex': {exc}") from exc
         return self
 
@@ -152,6 +157,20 @@ class Rule(StrictModel):
     response: Response = Field(default_factory=Response)
     safety: Safety = Field(default_factory=Safety)
 
+    def effective_mode(self, default: OperatingMode, agent: OperatingMode) -> OperatingMode:
+        modes = (agent, default, self.response.mode or default)
+        for mode in ("disabled", "audit", "approval"):
+            if mode in modes:
+                return mode
+        return "approval" if self.safety.requireApproval else "enforce"
+
+    @model_validator(mode="after")
+    def validate_protected_paths(self) -> Rule:
+        for path in self.safety.protectedPaths:
+            if not Path(path).is_absolute() or "\x00" in path or ".." in Path(path).parts:
+                raise ValueError("protectedPaths must be absolute paths without '..'")
+        return self
+
 
 class PolicyTemplate(StrictModel):
     apiVersion: Literal["disinfect.dev/v1alpha1"]
@@ -165,6 +184,32 @@ class PolicyTemplate(StrictModel):
         ids = [rule.id for rule in self.rules]
         if len(ids) != len(set(ids)):
             raise ValueError("rule IDs must be unique within a template")
+        for rule in self.rules:
+            mode = rule.effective_mode(self.defaults.mode, "enforce")
+            if not rule.enabled or mode in ("disabled", "audit") or not rule.response.actions:
+                continue
+            actions = rule.response.actions
+            if actions != [Action(type="file.quarantine", **{"from": "matched.files"})]:
+                raise ValueError(
+                    f"{rule.id}: active response requires file.quarantine from matched.files"
+                )
+            if not rule.safety.maxActionsPerRun or rule.safety.rollback == "unavailable":
+                raise ValueError(
+                    f"{rule.id}: quarantine requires maxActionsPerRun > 0 and rollback support"
+                )
+            detections = rule.detect.all or rule.detect.any
+            if len(detections) != 1 or detections[0].where.get("type") != "file":
+                raise ValueError(f"{rule.id}: quarantine requires one detection with type: file")
+            where = detections[0].where
+            for path in where.get("paths") or [where["path"]]:
+                if (
+                    not Path(path).is_absolute()
+                    or ".." in Path(path).parts
+                    or path.startswith("//")
+                ):
+                    raise ValueError(f"{rule.id}: quarantine requires absolute paths without '..'")
+            if mode == "enforce" and "sha256.equals" not in where:
+                raise ValueError(f"{rule.id}: automatic quarantine requires sha256.equals")
         return self
 
 
@@ -195,7 +240,40 @@ class Finding(StrictModel):
 
 
 class AgentSettings(StrictModel):
-    mode: Literal["audit"] = "audit"
+    mode: Literal["audit", "approval", "enforce"] = "audit"
+
+
+class ContainmentSettings(StrictModel):
+    allowedDirectories: list[str] = Field(default_factory=list)
+    maxActionsPerRun: int = Field(default=10, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def validate_directories(self) -> ContainmentSettings:
+        for directory in self.allowedDirectories:
+            path = Path(directory)
+            if (
+                not path.is_absolute()
+                or directory.startswith("//")
+                or "\x00" in directory
+                or os.path.normpath(directory) != directory
+                or directory == "/"
+                or path.parts[1]
+                in {
+                    "bin",
+                    "boot",
+                    "dev",
+                    "etc",
+                    "lib",
+                    "lib64",
+                    "proc",
+                    "run",
+                    "sbin",
+                    "sys",
+                    "usr",
+                }
+            ):
+                raise ValueError(f"unsafe containment directory: {directory!r}")
+        return self
 
 
 class PolicySettings(StrictModel):
@@ -212,5 +290,12 @@ class AgentConfiguration(StrictModel):
     apiVersion: Literal["disinfect.dev/v1alpha1"]
     kind: Literal["AgentConfiguration"]
     agent: AgentSettings = Field(default_factory=AgentSettings)
+    containment: ContainmentSettings = Field(default_factory=ContainmentSettings)
     policies: PolicySettings = Field(default_factory=PolicySettings)
     events: EventSettings = Field(default_factory=EventSettings)
+
+    @model_validator(mode="after")
+    def require_allowlist(self) -> AgentConfiguration:
+        if self.agent.mode != "audit" and not self.containment.allowedDirectories:
+            raise ValueError("active modes require containment.allowedDirectories")
+        return self

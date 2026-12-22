@@ -46,7 +46,7 @@ agent: {mode: audit, unsafe: true}
         load_config(config_path)
 
 
-def test_enforcement_mode_is_rejected_until_actions_exist(tmp_path: Path) -> None:
+def test_enforcement_mode_requires_allowed_directories(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         """apiVersion: disinfect.dev/v1alpha1
@@ -56,5 +56,17 @@ agent: {mode: enforce}
         encoding="utf-8",
     )
 
-    with pytest.raises(ConfigurationError, match="Input should be 'audit'"):
+    with pytest.raises(
+        ConfigurationError, match="active modes require containment.allowedDirectories"
+    ):
         load_config(config_path)
+
+
+def test_relative_init_works_from_another_directory(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    write_default_config(Path(".disinfect/config.yaml"), Path(".disinfect/state"))
+    config_path = tmp_path / ".disinfect/config.yaml"
+    monkeypatch.chdir(tmp_path.parent)
+    config = load_config(config_path)
+    assert policy_directories(config_path, config) == [tmp_path / ".disinfect/policies.d"]
+    assert database_path(config_path, config) == tmp_path / ".disinfect/state/disinfect.db"

@@ -8,12 +8,26 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from .collector import canonical_path, collect_file
-from .models import Detection, FileFact, Finding, OperatingMode, PolicyTemplate, Rule
+from .models import (
+    CollectionError,
+    Detection,
+    FileFact,
+    Finding,
+    OperatingMode,
+    PolicyTemplate,
+    Rule,
+)
 from .policy import policy_digest
+
+# Bounds memory. Paths past the limit are reported, never silently dropped.
+MAX_PATHS = 100_000
+# Receives the path, the reason and the scope that could not be inspected.
+Fail = Callable[[str, str, str], None]
 
 
 class UnsupportedCondition(ValueError):
@@ -50,8 +64,8 @@ def _match(fact: FileFact, where: dict[str, Any]) -> bool:
     return all(checks) if checks else fact.exists
 
 
-def _expand(pattern: str) -> list[str]:
-    """Expand each path component without swallowing directory read failures."""
+def _expand(pattern: str, fail: Fail) -> list[str]:
+    """Expand each path component. Report unreadable directories and keep going."""
     canonical = canonical_path(pattern)
     if not glob.has_magic(canonical):
         return [canonical]
@@ -73,17 +87,24 @@ def _expand(pattern: str) -> list[str]:
                                 follow_symlinks=False
                             ):
                                 continue
+                            if len(matches) >= MAX_PATHS:
+                                fail(pattern, f"only the first {MAX_PATHS} paths inspected", "/")
+                                break
                             matches.append(entry.path)
-                            if len(matches) > 1000:
-                                raise UnsupportedCondition("at most 1,000 paths per detection")
             except (FileNotFoundError, NotADirectoryError):
                 continue
+            except OSError as exc:
+                fail(parent, str(exc), parent)
+            if len(matches) >= MAX_PATHS:
+                if parent != parents[-1]:
+                    fail(pattern, f"only the first {MAX_PATHS} paths inspected", "/")
+                break
         parents = matches
     return parents
 
 
 def evaluate_detection(
-    detection: Detection, *, hash_evidence: bool = False
+    detection: Detection, fail: Fail, *, hash_evidence: bool = False
 ) -> tuple[bool, list[FileFact]]:
     where = detection.where
     wants_hash = (
@@ -93,18 +114,18 @@ def evaluate_detection(
     )
     expanded_paths: set[str] = set()
     for path in _paths(where):
-        expanded_paths.update(_expand(path))
-        if len(expanded_paths) > 1000:
-            raise UnsupportedCondition("at most 1,000 paths per detection")
+        expanded_paths.update(_expand(path, fail))
     matching = []
     for path in sorted(expanded_paths):
         try:
             path.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise UnsupportedCondition(f"non-UTF-8 file name: {path!a}") from exc
+        except UnicodeEncodeError:
+            fail(path, "non-UTF-8 file name", path)
+            continue
         fact = collect_file(path, include_hash=wants_hash, include_content="content.regex" in where)
         if fact.error:
-            raise OSError(f"{path!r}: {fact.error}")
+            fail(path, fact.error, path)
+            continue
         if _match(fact, where):
             matching.append(fact.model_copy(update={"content": None}))
     return bool(matching), matching
@@ -127,7 +148,13 @@ def _finding_id(
     return f"F-{digest}"
 
 
-def evaluate(policy: PolicyTemplate, *, global_mode: OperatingMode = "audit") -> list[Finding]:
+def evaluate(
+    policy: PolicyTemplate,
+    *,
+    global_mode: OperatingMode = "audit",
+    errors: list[CollectionError] | None = None,
+) -> list[Finding]:
+    """Evaluate every rule. Without an errors list, the first collection error raises."""
     findings: list[Finding] = []
     for rule in sorted(policy.rules, key=lambda item: item.id):
         mode = rule.effective_mode(policy.defaults.mode, global_mode)
@@ -135,9 +162,16 @@ def evaluate(policy: PolicyTemplate, *, global_mode: OperatingMode = "audit") ->
             continue
         detections = rule.detect.all if rule.detect.all is not None else rule.detect.any
         assert detections is not None
+
+        def fail(path: str, message: str, scope: str, rule_id: str = rule.id) -> None:
+            if errors is None:
+                raise OSError(f"{path!a}: {message}")
+            errors.append(CollectionError(policy.metadata.id, rule_id, path, message, scope))
+
         hash_evidence = mode in {"approval", "enforce"} and bool(rule.response.actions)
         results = [
-            evaluate_detection(detection, hash_evidence=hash_evidence) for detection in detections
+            evaluate_detection(detection, fail, hash_evidence=hash_evidence)
+            for detection in detections
         ]
         matched = (
             all(result[0] for result in results)

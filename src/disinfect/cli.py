@@ -37,6 +37,11 @@ def _display(value: object) -> str:
     return text if text.isprintable() else ascii(text)
 
 
+def _summary(messages: list[str], limit: int = 20) -> str:
+    text = "; ".join(messages[:limit])
+    return f"{text}; and {len(messages) - limit} more" if len(messages) > limit else text
+
+
 def _json(value: Any) -> None:
     print(json.dumps(value, indent=2, sort_keys=True))
 
@@ -129,19 +134,29 @@ def _scan(args: argparse.Namespace) -> int:
     config, state_database = _configured(args)
     paths = args.policy or discover_policy_files(policy_directories(args.config, config))
     policies = _policies(paths)
-    mode = "audit" if args.audit or args.policy else config.agent.mode
+    preview = bool(args.audit or args.policy)
+    mode = "audit" if preview else config.agent.mode
     quarantined = []
     response_error = None
     with StateStore(state_database) as store:
-        scan_id, findings, transitions = run_scan(store, policies, global_mode=mode)
+        # A preview records what a normal scan would. Evaluating it in audit mode would
+        # change finding identities and close pending approvals.
+        scan_id, findings, transitions, errors = run_scan(
+            store, policies, global_mode=config.agent.mode
+        )
+        if preview:
+            findings = [f.model_copy(update={"mode": "audit"}) for f in findings]
         automatic = [f for f in findings if f.mode == "enforce" and f.proposed_actions]
         if automatic:
+            failures: list[str] = []
             try:
-                quarantined.extend(
-                    Responder(store, config, args.config).quarantine(automatic, policies)
-                )
+                responder = Responder(store, config, args.config)
+                failures = responder.errors
+                quarantined.extend(responder.quarantine(automatic, policies, partial=True))
             except (ResponseError, StateError, OSError) as exc:
-                response_error = str(exc)
+                failures.append(str(exc))
+            if failures:
+                response_error = _summary(failures)
                 with store.connection:
                     store.append_event(
                         "response.failed",
@@ -149,9 +164,13 @@ def _scan(args: argparse.Namespace) -> int:
                         time=utc_now(),
                     )
                 print(
-                    f"error: {_display(exc)}; check quarantine list for completed actions",
+                    f"error: {_display(response_error)}; check quarantine list for completed actions",
                     file=sys.stderr,
                 )
+    for error in errors[:20]:
+        print(f"error: {_display(error.path)}: {_display(error.message)}", file=sys.stderr)
+    if len(errors) > 20:
+        print(f"error: {len(errors) - 20} more paths not inspected", file=sys.stderr)
     if args.format == "json":
         _json(
             {
@@ -162,6 +181,7 @@ def _scan(args: argparse.Namespace) -> int:
                 "mode": mode,
                 "quarantined": quarantined,
                 "response_error": response_error,
+                "errors": [error.as_dict() for error in errors],
             }
         )
     else:
@@ -175,9 +195,11 @@ def _scan(args: argparse.Namespace) -> int:
         print(f"{len(findings)} finding(s); {transition_text}")
         for item_id in quarantined:
             print(f"quarantined: {item_id}")
+        if errors:
+            print(f"scan incomplete: {len(errors)} error(s)")
         if not automatic:
             print("no changes made")
-    if response_error:
+    if response_error or errors:
         return 2
     return 1 if findings else 0
 
@@ -249,6 +271,9 @@ def _respond(args: argparse.Namespace) -> int:
             policies = _policies(discover_policy_files(policy_directories(args.config, config)))
             for item_id in responder.approve(args.finding_id, policies):
                 print(f"quarantined: {item_id}")
+            if responder.errors:
+                print(f"error: {_display(_summary(responder.errors))}", file=sys.stderr)
+                return 2
     return 0
 
 

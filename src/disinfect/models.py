@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -237,6 +238,26 @@ class Finding(StrictModel):
     mode: OperatingMode
     evidence: list[FileFact]
     proposed_actions: list[Action]
+
+
+@dataclass(frozen=True)
+class CollectionError:
+    """Something a rule could not inspect. Its absence from the findings proves nothing."""
+
+    policy_id: str
+    rule_id: str
+    path: str
+    message: str
+    # Earlier evidence at or below this path cannot be considered resolved.
+    scope: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "policy_id": self.policy_id,
+            "rule_id": self.rule_id,
+            "path": self.path,
+            "error": self.message,
+        }
 
 
 class AgentSettings(StrictModel):

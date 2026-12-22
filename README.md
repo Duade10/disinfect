@@ -180,8 +180,10 @@ is skipped. An active response supports one detection with an absolute path
 or list of paths, `type: file`, and one `file.quarantine` action from
 `matched.files`. Automatic quarantine additionally requires `sha256.equals`.
 Set `safety.requireApproval: true` to require review. Each rule needs a positive
-`safety.maxActionsPerRun`. Exceeding a rule or agent limit blocks the batch
-before any moves. `safety.protectedPaths` accepts absolute paths and patterns.
+`safety.maxActionsPerRun`. Automatic quarantine moves files up to the rule and
+agent limits, skips files it cannot move safely, and leaves the remainder for the
+next scan. The scan returns 2 while matched files remain. A manual approval that
+exceeds a limit is refused before any moves. `safety.protectedPaths` accepts absolute paths and patterns.
 
 ### Repair or undo
 
@@ -215,6 +217,9 @@ Neither overwrites a replacement at the original path.
   Repeated matches update or reopen findings. `scan --policy PATH` is always
   audit-only and reconciles just the selected policies. `--audit` and explicit
   policy scans still write scan history.
+- A file or directory that cannot be inspected does not stop the scan. Other files
+  and policies are still evaluated and contained. The scan returns 2, lists each
+  error, records `scan.incomplete`, and keeps earlier findings on those paths open.
 - `scan` returns **0** for no matches, **1** for findings (including successful
   containment), and **2** for errors. Add `--format json` for findings, transitions,
   completed quarantine IDs and response errors. Moves are per file. If a later
@@ -226,9 +231,9 @@ Neither overwrites a replacement at the original path.
 - Detection supports `file` and `file.hash`, `all` or `any`, existence, type,
   numeric owner, group, mode, size, SHA-256 equality or inequality, and
   `content.regex`. Globs include hidden names and expand one component at a
-  time with a 1,000-path limit. Content checks read at most 1 MiB of text and
-  omit the text from evidence. Collection errors fail the scan and preserve
-  existing findings.
+  time with a 100,000-path limit. Content checks read at most 1 MiB of text and
+  omit the text from evidence. Larger files, non-UTF-8 names and paths past the
+  limit are reported as errors.
 
 ## Schedule scans
 

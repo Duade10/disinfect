@@ -57,7 +57,7 @@ def _expand(pattern: str) -> list[str]:
         return [canonical]
     path = Path(canonical)
     parents = [path.anchor]
-    for part in path.parts[1:]:
+    for index, part in enumerate(path.parts[1:], start=1):
         if not glob.has_magic(part):
             parents = [os.path.join(parent, part) for parent in parents]
             continue
@@ -67,6 +67,12 @@ def _expand(pattern: str) -> list[str]:
                 with os.scandir(parent) as entries:
                     for entry in entries:
                         if fnmatch.fnmatchcase(entry.name, part):
+                            # A wildcard directory in an upload tree must not
+                            # expand through a symlink into unrelated files.
+                            if index < len(path.parts) - 1 and not entry.is_dir(
+                                follow_symlinks=False
+                            ):
+                                continue
                             matches.append(entry.path)
                             if len(matches) > 1000:
                                 raise UnsupportedCondition("at most 1,000 paths per detection")

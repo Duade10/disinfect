@@ -50,10 +50,34 @@ def _policy_validate(path: Path) -> int:
 
 def _template(args: argparse.Namespace) -> int:
     if args.action == "list":
-        for name, spec in templates.CATALOG.items():
-            digest = f"  --sha256 ({spec.digest})" if spec.digest else ""
-            print(f"{name:16} {','.join(spec.modes):24} {spec.description}")
-            print(f"{'':16} --path {spec.path}{digest}")
+        catalog = templates.VERSIONS if args.all_versions else templates.CATALOG
+        entries = [
+            spec for spec in catalog.values() if not args.category or spec.category == args.category
+        ]
+        if args.format == "json":
+            _json(
+                [
+                    {
+                        "name": spec.name,
+                        "version": spec.version,
+                        "category": spec.category,
+                        "description": spec.description,
+                        "path": spec.path,
+                        "path_kind": spec.path_kind,
+                        "modes": spec.modes,
+                        "sha256": spec.digest,
+                        "latest": spec == templates.CATALOG[spec.name],
+                    }
+                    for spec in entries
+                ]
+            )
+        else:
+            for spec in entries:
+                digest = f"  --sha256 ({spec.digest})" if spec.digest else ""
+                print(
+                    f"{spec.category:10} {spec.ref:26} {','.join(spec.modes):24} {spec.description}"
+                )
+                print(f"{'':10} --path {spec.path} ({spec.path_kind}){digest}")
         return 0
     policy = templates.render(
         args.name, path=args.path, sha256=args.sha256, mode=args.mode, policy_id=args.id
@@ -291,12 +315,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     template = subcommands.add_parser("template", help="browse and install built-in policies")
     catalog = template.add_subparsers(dest="action", required=True)
-    catalog.add_parser("list", help="show supported modes and inputs")
+    listing = catalog.add_parser("list", help="show supported versions, modes and inputs")
+    listing.add_argument("--category", choices=templates.CATEGORIES)
+    listing.add_argument("--all-versions", action="store_true", help="include previous revisions")
+    listing.add_argument("--format", choices=("table", "json"), default="table")
     show = catalog.add_parser("show", help="preview a policy as YAML")
     install = catalog.add_parser("install", help="create a policy in the configured directory")
     _add_config_argument(install)
     for command in (show, install):
-        command.add_argument("name", choices=sorted(templates.CATALOG))
+        command.add_argument(
+            "name", metavar="NAME[@VERSION]", help="use the latest or pin a revision"
+        )
         command.add_argument("--path", help="absolute file or directory to monitor")
         command.add_argument("--sha256", help="trusted baseline or known unwanted digest")
         command.add_argument("--id", help="unique policy ID (default: local.NAME)")

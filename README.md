@@ -52,37 +52,74 @@ Default system paths are `/etc/disinfect/config.yaml` and `/var/lib/disinfect`.
 
 ## Built-in policy templates
 
-The installed CLI includes six templates. Each generates ordinary YAML you can
-review and edit. All start in `audit` unless you explicitly pass `--mode`.
-Installing a template writes a policy for the next scan. It never starts a scan.
-
-| Template | What it checks | Available modes |
-| --- | --- | --- |
-| `file-integrity` | A file is missing, no longer regular, or differs from a trusted digest | Audit |
-| `ssh-keys` | The same integrity check for an authorized_keys file | Audit |
-| `cron` | Non-comment lines referencing temporary directories in files under `/etc/cron.d` | Audit |
-| `systemd` | Service start lines referencing temporary directories in `/etc/systemd/system/*.service` | Audit |
-| `upload-scripts` | PHP and PHTML extensions, including mixed case, in a data-only directory | Audit, approval |
-| `known-file` | Files matching a specific unwanted digest | Audit, approval, enforce |
-
-The cron and systemd checks look for references to `/tmp/`, `/var/tmp/` or
-`/dev/shm/`. Review the matches in context. Directory checks cover direct
-children only. For integrity checks, supply the digest of a reviewed clean
-file. For `known-file`, supply the digest of the **unwanted** file.
+The CLI ships with 17 versioned templates. Use `template list` to see the
+latest revision of each template. `template show` prints a complete YAML policy
+without changing anything. `template install` writes the policy for the next
+scan. All templates default to audit mode.
 
 ```sh
-disinfect template list
-disinfect template show systemd
-disinfect template show upload-scripts --path /srv/uploads --mode approval
-disinfect template install ssh-keys --config "$config" --path "$HOME/.ssh/authorized_keys" \
-  --id local.ssh-account --sha256 "$TRUSTED_SHA256"
+uv run disinfect template list --category wordpress
+uv run disinfect template list --all-versions --format json
+uv run disinfect template show systemd@1.0.0
+uv run disinfect template show wordpress-uploads@1.0.0 --path /srv/blog/wp-content/uploads
+uv run disinfect template install laravel-public --path /srv/app/public --config .disinfect/config.yaml
 ```
 
-Set `config` to your initialized configuration path. Use `--path` for a
-literal absolute file or directory and `--id` to install multiple instances.
-`template install` refuses duplicate IDs and existing filenames. If you have
-multiple policy directories, use `template show` to export YAML and put the
-reviewed file in the directory of your choice.
+### Choose a template
+
+| Category | Templates | What to review |
+| --- | --- | --- |
+| WordPress | `wordpress-uploads`, `wordpress-config`, `wordpress-backups` | PHP-like uploads in the root or year/month folders, debug mode, and copies of wp-config.php |
+| Laravel | `laravel-debug`, `laravel-public` | Debug mode in .env and environment files, logs or database dumps directly under public/ |
+| Docker | `docker-compose`, `docker-daemon` | Compose privileges, host networking, Docker socket mounts, and daemon.json integrity |
+| SSH | `ssh-server`, `ssh-keys` | Explicit authentication settings in sshd_config and sshd_config.d/*.conf, plus authorized_keys integrity |
+| Linux | `linux-accounts`, `linux-preload`, `linux-sudoers`, `cron`, `systemd` | Additional UID 0 accounts, preload entries, passwordless ALL grants, and references to temporary directories in jobs or service start commands |
+| General | `file-integrity`, `upload-scripts`, `known-file` | File changes, PHP and PHTML uploads, or an unwanted digest |
+
+### Pin a revision
+
+A bare name selects the newest bundled revision. An exact reference such as
+`systemd@1.0.0` selects only that revision. Version 1.0.0 checks `*.service`
+files. Version 1.1.0 also checks `*.service.d/*.conf` and `service.d/*.conf`
+[drop-ins](https://man7.org/linux/man-pages/man5/systemd.unit.5.html).
+The selected version appears in `metadata.version`. Updating the CLI leaves
+installed YAML untouched. To upgrade a policy, preview the new revision and
+review the diff before replacing the old file.
+
+Use `--path` for a literal absolute file or directory. Check the default target
+and required inputs with `template list`. Use a unique `--id` for multiple sites
+or revisions. Installation refuses duplicate IDs and existing files. With
+multiple configured policy directories, export the YAML using `template show`
+and place the reviewed policy in the intended directory.
+
+For `file-integrity`, `docker-daemon` and `ssh-keys`, supply the SHA-256 of
+a trusted clean file. These also report a missing file, symlink or other change
+of file type. For `known-file`, supply the digest of the **unwanted** file.
+
+```sh
+uv run disinfect template install ssh-keys --config .disinfect/config.yaml \
+  --path "$HOME/.ssh/authorized_keys" --id local.ssh-account --sha256 "$TRUSTED_SHA256"
+```
+
+### Understand the coverage
+
+- Text checks flag matching lines. Review findings against the effective
+  configuration. The scanner does not evaluate PHP, expand variables,
+  resolve arbitrary includes, or ask running services for their settings.
+  See the [WordPress debug options](https://developer.wordpress.org/advanced-administration/debug/debug-wordpress/),
+  [Laravel deployment guide](https://laravel.com/docs/13.x/deployment),
+  [Compose trust model](https://docs.docker.com/compose/trust-model/) and
+  [OpenSSH configuration reference](https://man.openbsd.org/sshd_config).
+- Choose paths that exist on your server. Most templates look for positive
+  matches, so a missing directory or an absent configuration can produce zero
+  findings. Only the baseline templates report a missing target.
+- `wordpress-uploads` looks for PHP, PHP with a one-digit suffix, PHTML and PHAR
+  extensions in the uploads root, `YYYY/`, and `YYYY/MM/`. Adjust the root for
+  [custom upload layouts](https://developer.wordpress.org/reference/functions/wp_upload_dir/).
+  Wildcard directory components skip symlinks. Scans do not recurse arbitrarily.
+- Only `wordpress-uploads`, `upload-scripts` and `known-file` support approval.
+  Each matched file's **immediate parent** must be allowed, including individual
+  year/month directories. Only `known-file` supports automatic quarantine.
 
 ## Review and contain files
 

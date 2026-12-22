@@ -49,7 +49,7 @@ def test_unsafe_template_inputs_are_rejected(args):
     assert main(["template", "show", *args]) == 2
 
 
-@pytest.mark.parametrize("name", ["file-integrity", "ssh-keys"])
+@pytest.mark.parametrize("name", ["file-integrity", "ssh-keys", "docker-daemon"])
 def test_integrity_flags_missing_replaced_or_changed_files(tmp_path, capsys, name):
     target = tmp_path / "watched"
     path = tmp_path / "policy.yaml"
@@ -90,7 +90,7 @@ def test_temporary_path_checks_do_not_report_commented_lines(
     assert finding.evidence[0].content is None
 
 
-@pytest.mark.parametrize("name", ["known-file", "upload-scripts"])
+@pytest.mark.parametrize("name", ["known-file", "upload-scripts", "wordpress-uploads"])
 def test_response_template_workflow(tmp_path, capsys, name):
     root = tmp_path / "uploads"
     root.mkdir()
@@ -121,7 +121,7 @@ def test_response_template_workflow(tmp_path, capsys, name):
     capsys.readouterr()
     assert main(["scan", *config, "--format", "json"]) == 1
     scan = json.loads(capsys.readouterr().out)
-    if name == "upload-scripts":
+    if name != "known-file":
         assert target.exists()
         assert main(["quarantine", "apply", scan["findings"][0]["finding_id"], *config]) == 0
     assert not target.exists()

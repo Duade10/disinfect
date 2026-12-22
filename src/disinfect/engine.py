@@ -92,9 +92,13 @@ def evaluate_detection(
             raise UnsupportedCondition("at most 1,000 paths per detection")
     matching = []
     for path in sorted(expanded_paths):
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise UnsupportedCondition(f"non-UTF-8 file name: {path!a}") from exc
         fact = collect_file(path, include_hash=wants_hash, include_content="content.regex" in where)
         if fact.error:
-            raise OSError(f"{path}: {fact.error}")
+            raise OSError(f"{path!r}: {fact.error}")
         if _match(fact, where):
             matching.append(fact.model_copy(update={"content": None}))
     return bool(matching), matching

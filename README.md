@@ -36,8 +36,9 @@ It cleans up the temporary directory on exit.
 
 ```sh
 uv run disinfect init --config .disinfect/config.yaml --state-dir .disinfect/state
-cp examples/policies/suspicious-tmp.yaml .disinfect/policies.d/
-uv run disinfect policy validate examples/policies/suspicious-tmp.yaml
+uv run disinfect template list
+uv run disinfect template install cron --config .disinfect/config.yaml
+uv run disinfect policy validate .disinfect/policies.d/local.cron.yaml
 uv run disinfect scan --config .disinfect/config.yaml
 uv run disinfect findings list --config .disinfect/config.yaml
 uv run disinfect events list --config .disinfect/config.yaml
@@ -48,6 +49,40 @@ Configuration paths for SQLite and policy discovery resolve relative to the
 config file. If an older relative-path initialization produced a duplicated
 `.disinfect/.disinfect` directory, set `policies.directories` to `[policies.d]`.
 Default system paths are `/etc/disinfect/config.yaml` and `/var/lib/disinfect`.
+
+## Built-in policy templates
+
+The installed CLI includes six templates. Each generates ordinary YAML you can
+review and edit. All start in `audit` unless you explicitly pass `--mode`.
+Installing a template writes a policy for the next scan. It never starts a scan.
+
+| Template | What it checks | Available modes |
+| --- | --- | --- |
+| `file-integrity` | A file is missing, no longer regular, or differs from a trusted digest | Audit |
+| `ssh-keys` | The same integrity check for an authorized_keys file | Audit |
+| `cron` | Non-comment lines referencing temporary directories in files under `/etc/cron.d` | Audit |
+| `systemd` | Service start lines referencing temporary directories in `/etc/systemd/system/*.service` | Audit |
+| `upload-scripts` | PHP and PHTML extensions, including mixed case, in a data-only directory | Audit, approval |
+| `known-file` | Files matching a specific unwanted digest | Audit, approval, enforce |
+
+The cron and systemd checks look for references to `/tmp/`, `/var/tmp/` or
+`/dev/shm/`. Review the matches in context. Directory checks cover direct
+children only. For integrity checks, supply the digest of a reviewed clean
+file. For `known-file`, supply the digest of the **unwanted** file.
+
+```sh
+disinfect template list
+disinfect template show systemd
+disinfect template show upload-scripts --path /srv/uploads --mode approval
+disinfect template install ssh-keys --config "$config" --path "$HOME/.ssh/authorized_keys" \
+  --id local.ssh-account --sha256 "$TRUSTED_SHA256"
+```
+
+Set `config` to your initialized configuration path. Use `--path` for a
+literal absolute file or directory and `--id` to install multiple instances.
+`template install` refuses duplicate IDs and existing filenames. If you have
+multiple policy directories, use `template show` to export YAML and put the
+reviewed file in the directory of your choice.
 
 ## Review and contain files
 
@@ -61,7 +96,7 @@ uv tool install .
 config="$HOME/.config/disinfect/config.yaml"
 disinfect init --config "$config" --state-dir "$HOME/.local/state/disinfect" \
   --mode approval --allow-dir /srv/uploads
-cp examples/response/unexpected-script.yaml "$HOME/.config/disinfect/policies.d/"
+disinfect template install upload-scripts --config "$config" --path /srv/uploads --mode approval
 disinfect doctor --config "$config"
 disinfect scan --config "$config"
 disinfect findings list --config "$config" --format json
@@ -85,10 +120,10 @@ protected paths and cross-filesystem moves are refused.
 
 ### Turn on automatic containment
 
-1. Review [the known-file example](examples/response/known-file.yaml). Replace
-   the harmless demo digest with a trusted indicator for a specific unwanted
-   file and narrow the path to the intended files. Install the edited policy
-   under `policies.d/`.
+1. With the agent still in approval mode, set `UNWANTED_SHA256` to a trusted
+   indicator for a specific unwanted file. Run
+   `disinfect template install known-file --config "$config" --path /srv/uploads --mode enforce --sha256 "$UNWANTED_SHA256"`.
+   The [repository example](examples/response/known-file.yaml) uses a harmless demo digest.
 2. Validate with `disinfect policy validate PATH` and preview with
    `disinfect scan --audit --config "$config"`.
 3. Set `agent.mode` to `enforce` in the existing config. Keep the allowed
@@ -134,7 +169,8 @@ Neither overwrites a replacement at the original path.
 ### Operational limits
 
 - The quarantine directory is `quarantine/` beside the database, owned by the
-  agent with mode `0700`. Use a private state directory on the same filesystem
+  agent with mode `0700`. The database must be an owner-only regular file with
+  a single link. Use a private state directory owned by the agent on the same filesystem
   as the monitored files. Quarantine uses Linux
   [renameat2 with RENAME_NOREPLACE](https://man7.org/linux/man-pages/man2/rename.2.html).
   It preserves the original file and permissions. Never execute isolated files.

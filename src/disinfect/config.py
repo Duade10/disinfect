@@ -32,20 +32,21 @@ def load_config(path: Path) -> AgentConfiguration:
         raise ConfigurationError(f"{path}: {exc}") from exc
 
 
-def resolve_path(config_path: Path, value: str) -> Path:
+def resolve_path(config_path: Path, value: str, *, database: bool = False) -> Path:
     if not value.strip() or "\x00" in value:
         raise ConfigurationError("configuration paths must be non-empty and contain no NUL bytes")
     try:
         path = Path(value).expanduser()
         if not path.is_absolute():
             path = config_path.parent / path
-        return path.resolve()
+        # Keep the last component intact so StateStore can reject symlinks.
+        return path.parent.resolve() / path.name if database else path.resolve()
     except RuntimeError as exc:
         raise ConfigurationError(f"cannot resolve {value!r}: {exc}") from exc
 
 
 def database_path(config_path: Path, config: AgentConfiguration) -> Path:
-    return resolve_path(config_path, config.events.database)
+    return resolve_path(config_path, config.events.database, database=True)
 
 
 def policy_directories(config_path: Path, config: AgentConfiguration) -> list[Path]:

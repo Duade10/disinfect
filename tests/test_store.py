@@ -118,3 +118,40 @@ def test_collection_failure_does_not_resolve_findings(tmp_path: Path) -> None:
         assert store.list_findings()[0]["status"] == "open"
         assert store.list_events()[-1]["type"] == "scan.failed"
         assert store.verify_event_chain()[0]
+
+
+def test_event_tail_deletion_fails_verification(tmp_path: Path) -> None:
+    with StateStore(tmp_path / "state.db") as store:
+        assert store.verify_event_chain() == (True, 0)
+        scan_id = store.start_scan([])
+        store.complete_scan(scan_id, [], [])
+        store.connection.execute("DELETE FROM events WHERE sequence = 2")
+        assert store.verify_event_chain() == (False, 1)
+        store.connection.execute("DELETE FROM events")
+        assert store.verify_event_chain() == (False, 0)
+
+
+def test_unrelated_files_are_untouched(tmp_path: Path) -> None:
+    import sqlite3
+
+    import pytest
+
+    from disinfect.store import StateError
+
+    path = tmp_path / "other"
+    path.write_bytes(b"ordinary file")
+    path.chmod(0o644)
+    with pytest.raises(StateError):
+        StateStore(path)
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert path.read_bytes() == b"ordinary file"
+
+    unrelated = tmp_path / "other.db"
+    db = sqlite3.connect(unrelated)
+    db.execute("CREATE TABLE data (key TEXT)")
+    db.close()
+    unrelated.chmod(0o600)
+    before = unrelated.read_bytes()
+    with pytest.raises(StateError, match="not a Disinfect"):
+        StateStore(unrelated)
+    assert unrelated.read_bytes() == before

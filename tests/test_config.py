@@ -70,3 +70,16 @@ def test_relative_init_works_from_another_directory(tmp_path: Path, monkeypatch)
     config = load_config(config_path)
     assert policy_directories(config_path, config) == [tmp_path / ".disinfect/policies.d"]
     assert database_path(config_path, config) == tmp_path / ".disinfect/state/disinfect.db"
+
+
+def test_database_symlink_is_rejected(tmp_path: Path) -> None:
+    from disinfect.store import StateError, StateStore
+
+    config = tmp_path / "config.yaml"
+    state = tmp_path / "state"
+    write_default_config(config, state)
+    with StateStore(state / "other.db"):
+        pass
+    (state / "disinfect.db").symlink_to(state / "other.db")
+    with pytest.raises(StateError, match="regular database file"):
+        StateStore(database_path(config, load_config(config)))

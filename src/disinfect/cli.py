@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, templates
 from .config import (
     DEFAULT_CONFIG_PATH,
     ConfigurationError,
@@ -31,6 +31,12 @@ from .scanner import run_scan
 from .store import StateError, StateStore, utc_now
 
 
+def _display(value: object) -> str:
+    """Keep file names containing control characters on one terminal line."""
+    text = str(value)
+    return text if text.isprintable() else ascii(text)
+
+
 def _json(value: Any) -> None:
     print(json.dumps(value, indent=2, sort_keys=True))
 
@@ -39,6 +45,24 @@ def _policy_validate(path: Path) -> int:
     policy = load_policy(path)
     print(f"valid: {policy.metadata.id}@{policy.metadata.version}")
     print(f"digest: {policy_digest(policy)}")
+    return 0
+
+
+def _template(args: argparse.Namespace) -> int:
+    if args.action == "list":
+        for name, spec in templates.CATALOG.items():
+            digest = f"  --sha256 ({spec.digest})" if spec.digest else ""
+            print(f"{name:16} {','.join(spec.modes):24} {spec.description}")
+            print(f"{'':16} --path {spec.path}{digest}")
+        return 0
+    policy = templates.render(
+        args.name, path=args.path, sha256=args.sha256, mode=args.mode, policy_id=args.id
+    )
+    if args.action == "show":
+        print(templates.as_yaml(policy), end="")
+    else:
+        destination = templates.install(policy, args.config)
+        print(f"installed: {destination}  policy mode={policy.defaults.mode}")
     return 0
 
 
@@ -100,7 +124,10 @@ def _scan(args: argparse.Namespace) -> int:
                         {"scan_id": scan_id, "error": response_error},
                         time=utc_now(),
                     )
-                print(f"error: {exc}; check quarantine list for completed actions", file=sys.stderr)
+                print(
+                    f"error: {_display(exc)}; check quarantine list for completed actions",
+                    file=sys.stderr,
+                )
     if args.format == "json":
         _json(
             {
@@ -116,7 +143,7 @@ def _scan(args: argparse.Namespace) -> int:
     else:
         print(f"Scan: {scan_id}  policies={len(policies)}  mode={mode}")
         for finding in findings:
-            resources = ", ".join(item.path for item in finding.evidence)
+            resources = ", ".join(_display(item.path) for item in finding.evidence)
             print(f"{finding.severity.upper():8} {finding.policy_id}/{finding.rule_id}")
             print(f"         {finding.title}  {finding.finding_id}  mode={finding.mode}")
             print(f"         evidence: {resources}")
@@ -185,15 +212,15 @@ def _respond(args: argparse.Namespace) -> int:
                 _json(records)
             else:
                 for item in records:
-                    print(f"{item['id']}  {item['status']:12}  {item['path']}")
+                    print(f"{item['id']}  {item['status']:12}  {_display(item['path'])}")
                 print(f"{len(records)} record(s)")
             return 0
         responder = Responder(store, config, args.config)
         if args.command == "repair":
             path = responder.recover(args.id, source=args.source, sha256=args.sha256)
-            print(f"repaired: {path}")
+            print(f"repaired: {_display(path)}")
         elif args.action == "restore":
-            print(f"restored: {responder.recover(args.id)}")
+            print(f"restored: {_display(responder.recover(args.id))}")
         else:
             policies = _policies(discover_policy_files(policy_directories(args.config, config)))
             for item_id in responder.approve(args.finding_id, policies):
@@ -262,6 +289,19 @@ def build_parser() -> argparse.ArgumentParser:
     validate = policy_commands.add_parser("validate")
     validate.add_argument("path", type=Path)
 
+    template = subcommands.add_parser("template", help="browse and install built-in policies")
+    catalog = template.add_subparsers(dest="action", required=True)
+    catalog.add_parser("list", help="show supported modes and inputs")
+    show = catalog.add_parser("show", help="preview a policy as YAML")
+    install = catalog.add_parser("install", help="create a policy in the configured directory")
+    _add_config_argument(install)
+    for command in (show, install):
+        command.add_argument("name", choices=sorted(templates.CATALOG))
+        command.add_argument("--path", help="absolute file or directory to monitor")
+        command.add_argument("--sha256", help="trusted baseline or known unwanted digest")
+        command.add_argument("--id", help="unique policy ID (default: local.NAME)")
+        command.add_argument("--mode", choices=("audit", "approval", "enforce"), default="audit")
+
     scan = subcommands.add_parser("scan", help="evaluate configured policies")
     _add_config_argument(scan)
     scan.add_argument(
@@ -318,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "init":
             return _init(args)
+        if args.command == "template":
+            return _template(args)
         if args.command == "policy" and args.policy_command == "validate":
             return _policy_validate(args.path)
         if args.command == "scan":

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
@@ -29,12 +31,33 @@ class StateStore(AbstractContextManager["StateStore"]):
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
-        self.connection = sqlite3.connect(path)
-        path.chmod(0o600)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.execute("PRAGMA journal_mode = WAL")
+        parent = path.parent.stat()
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+            raise StateError("use a state directory owned by the agent and not writable by others")
         try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            info = path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                raise StateError(
+                    f"expected an owner-only regular database file with a single link: {path}"
+                )
+            created = False
+        else:
+            os.close(fd)
+            created = True
+        self.connection = sqlite3.connect(path)
+        try:
+            self.connection.row_factory = sqlite3.Row
+            if not created:
+                self._check_schema()
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            self.connection.execute("PRAGMA journal_mode = WAL")
             self._migrate()
         except Exception:
             self.connection.close()
@@ -43,15 +66,20 @@ class StateStore(AbstractContextManager["StateStore"]):
     def __exit__(self, *args: object) -> None:
         self.connection.close()
 
+    def _check_schema(self) -> None:
+        tables = {
+            row[0]
+            for row in self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if not {"metadata", "scans", "findings", "events"} <= tables:
+            raise StateError(f"not a Disinfect state database: {self.path}")
+        version = self.connection.execute(
+            "SELECT value FROM metadata WHERE key = 'schema_version'"
+        ).fetchone()
+        if version is None or version["value"] != str(SCHEMA_VERSION):
+            raise StateError(f"unsupported database schema; expected {SCHEMA_VERSION}")
+
     def _migrate(self) -> None:
-        if self.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
-        ).fetchone():
-            version = self.connection.execute(
-                "SELECT value FROM metadata WHERE key = 'schema_version'"
-            ).fetchone()
-            if version is None or version["value"] != str(SCHEMA_VERSION):
-                raise StateError(f"unsupported database schema; expected {SCHEMA_VERSION}")
         self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS metadata (
@@ -124,7 +152,17 @@ class StateStore(AbstractContextManager["StateStore"]):
         ).fetchone()
         if row is None:
             raise StateError(f"quarantine not found: {item_id}")
-        return dict(row)
+        item = dict(row)
+        # Never take the restore destination or expected bytes solely from
+        # a mutable inventory row. Check against the verified action history.
+        original = {key: item[key] for key in ("id", "finding_id", "path", "sha256")}
+        recorded = self.connection.execute(
+            """SELECT 1 FROM events WHERE type = 'quarantine.moving' AND payload_json = ?""",
+            (json.dumps(original, sort_keys=True),),
+        ).fetchone()
+        if recorded is None:
+            raise StateError(f"quarantine record differs from event history: {item_id}")
+        return item
 
     def begin_quarantine(self, finding_id: str, path: str, digest: str) -> str:
         item_id = f"Q-{uuid4().hex}"
@@ -175,6 +213,8 @@ class StateStore(AbstractContextManager["StateStore"]):
     def append_event(
         self, event_type: str, payload: dict[str, Any], *, time: str
     ) -> dict[str, Any]:
+        if not self.connection.in_transaction:
+            self.connection.execute("BEGIN IMMEDIATE")
         event = make_event(
             event_type,
             payload,
@@ -398,8 +438,19 @@ class StateStore(AbstractContextManager["StateStore"]):
     def verify_event_chain(self) -> tuple[bool, int]:
         previous: str | None = None
         count = 0
-        for row in self.connection.execute("SELECT * FROM events ORDER BY sequence"):
+        # Include SQLite's highest issued sequence in the same snapshot, even
+        # when the last (or every) event has been deleted.
+        rows = self.connection.execute(
+            """SELECT events.*, history.last_sequence
+               FROM (SELECT COALESCE(MAX(seq), 0) AS last_sequence
+                     FROM sqlite_sequence WHERE name = 'events') AS history
+               LEFT JOIN events ON 1 ORDER BY sequence"""
+        )
+        for row in rows:
             event = dict(row)
+            last_sequence = event.pop("last_sequence")
+            if event["sequence"] is None:
+                return last_sequence == 0, 0
             if event.pop("sequence") != count + 1:
                 return False, count
             try:
@@ -411,7 +462,7 @@ class StateStore(AbstractContextManager["StateStore"]):
                 return False, count
             previous = event["event_hash"]
             count += 1
-        return True, count
+        return count == last_sequence, count
 
 
 def severity_sort(findings: Iterable[Finding]) -> list[Finding]:

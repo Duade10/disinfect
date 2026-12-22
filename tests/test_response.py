@@ -256,3 +256,28 @@ def test_init_rejects_unsafe_allowlist(tmp_path, directory):
         == 2
     )
     assert not config.exists()
+
+
+def test_restore_rejects_modified_inventory(setup_agent):
+    run, target, state, _, _ = setup_agent
+    [qid] = run("scan", "--format", "json", status=1)["quarantined"]
+    wrong = target.parent / "wrong"
+    with StateStore(state / "disinfect.db") as store, store.connection:
+        store.connection.execute("UPDATE quarantines SET path = ?", (str(wrong),))
+    assert "differs from event history" in run("quarantine", "restore", qid, status=2)
+    assert not wrong.exists() and not target.exists()
+    assert (state / "quarantine" / qid).read_bytes() == b"sample"
+
+
+def test_control_characters_are_escaped_in_tables(setup_agent):
+    run, target, _, _, _ = setup_agent
+    target.rename(target.parent / "two\nlines")
+    assert r"two\nlines" in run("scan", status=1)
+    assert r"two\nlines" in run("quarantine", "list")
+
+
+def test_unrepresentable_file_name_fails_scan_cleanly(setup_agent):
+    run, target, _, _, _ = setup_agent
+    os.rename(target, os.fsencode(target.parent) + b"/bad-\xff")
+    assert "non-UTF-8" in run("scan", status=2)
+    assert "scan.failed" in run("events", "list")

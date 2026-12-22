@@ -37,21 +37,21 @@ def test_finding_lifecycle_and_event_chain(tmp_path: Path) -> None:
     policy = policy_for(target)
 
     with StateStore(database) as store:
-        _, first, transitions = run_scan(store, [policy])
+        _, first, transitions, _ = run_scan(store, [policy])
         finding_id = first[0].finding_id
         assert transitions == {"opened": 1, "updated": 0, "reopened": 0, "resolved": 0}
 
-        _, _, transitions = run_scan(store, [policy])
+        _, _, transitions, _ = run_scan(store, [policy])
         assert transitions["updated"] == 1
 
         target.unlink()
-        _, findings, transitions = run_scan(store, [policy])
+        _, findings, transitions, _ = run_scan(store, [policy])
         assert findings == []
         assert transitions["resolved"] == 1
         assert store.get_finding(finding_id)["status"] == "resolved"
 
         target.write_text("returned", encoding="utf-8")
-        _, reopened, transitions = run_scan(store, [policy])
+        _, reopened, transitions, _ = run_scan(store, [policy])
         assert reopened[0].finding_id == finding_id
         assert transitions["reopened"] == 1
         assert store.get_finding(finding_id)["status"] == "open"
@@ -102,8 +102,6 @@ def test_state_database_is_owner_only(tmp_path: Path) -> None:
 
 
 def test_collection_failure_does_not_resolve_findings(tmp_path: Path) -> None:
-    import pytest
-
     from disinfect.collector import MAX_CONTENT_BYTES
 
     target = tmp_path / "test.txt"
@@ -113,10 +111,11 @@ def test_collection_failure_does_not_resolve_findings(tmp_path: Path) -> None:
     with StateStore(tmp_path / "state.db") as store:
         run_scan(store, [policy])
         target.write_bytes(b"x" * (MAX_CONTENT_BYTES + 1))
-        with pytest.raises(OSError, match="content exceeds"):
-            run_scan(store, [policy])
+        _, findings, transitions, errors = run_scan(store, [policy])
+        assert not findings and not transitions["resolved"]
+        assert "content exceeds" in errors[0].message
         assert store.list_findings()[0]["status"] == "open"
-        assert store.list_events()[-1]["type"] == "scan.failed"
+        assert "scan.incomplete" in [event["type"] for event in store.list_events()]
         assert store.verify_event_chain()[0]
 
 
@@ -155,3 +154,43 @@ def test_unrelated_files_are_untouched(tmp_path: Path) -> None:
     with pytest.raises(StateError, match="not a Disinfect"):
         StateStore(unrelated)
     assert unrelated.read_bytes() == before
+
+
+def test_unrelated_error_does_not_keep_a_fixed_finding_open(tmp_path: Path) -> None:
+    from disinfect.collector import MAX_CONTENT_BYTES
+
+    target = tmp_path / "a.txt"
+    target.write_text("marker")
+    (tmp_path / "large.txt").write_bytes(b"x" * (MAX_CONTENT_BYTES + 1))
+    policy = policy_for(tmp_path / "*.txt")
+    policy.rules[0].detect.all[0].where["content.regex"] = "marker"
+    with StateStore(tmp_path / "state.db") as store:
+        _, findings, _, errors = run_scan(store, [policy])
+        assert len(findings) == len(errors) == 1
+        target.write_text("clean")
+        _, findings, transitions, errors = run_scan(store, [policy])
+        assert not findings and errors and transitions["resolved"] == 1
+
+
+def test_unreadable_directory_keeps_findings_below_it_open(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    (folder / "a.txt").touch()
+    other = tmp_path / "other"
+    other.touch()
+    policies = [policy_for(folder / "*.txt"), policy_for(other, "local.other")]
+    scandir = os.scandir
+
+    def denied(path):
+        if str(path) == str(folder):
+            raise PermissionError(13, "Permission denied", str(path))
+        return scandir(path)
+
+    with StateStore(tmp_path / "state.db") as store:
+        run_scan(store, policies)
+        monkeypatch.setattr(os, "scandir", denied)
+        _, findings, transitions, errors = run_scan(store, policies)
+        assert [f.policy_id for f in findings] == ["local.other"]
+        assert not transitions["resolved"] and errors[0].path == str(folder)

@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from disinfect import engine
 from disinfect.engine import evaluate
 from disinfect.models import PolicyTemplate
 
@@ -89,3 +92,22 @@ def test_glob_matches_hidden_files_but_does_not_invent_missing_paths(tmp_path: P
     (tmp_path / ".hidden.txt").touch()
     assert evaluate(policy)[0].evidence[0].path == str(tmp_path / ".hidden.txt")
     assert evaluate(policy_for(tmp_path / "*.absent", exists=False)) == []
+
+
+def test_path_limit_is_reported_and_still_evaluates(tmp_path: Path, monkeypatch) -> None:
+    for name in ("a", "b", "c"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(engine, "MAX_PATHS", 2)
+    errors = []
+    [finding] = evaluate(policy_for(tmp_path / "*"), errors=errors)
+    assert len(finding.evidence) == 2
+    assert "first 2 paths" in errors[0].message and errors[0].scope == "/"
+    with pytest.raises(OSError, match="first 2 paths"):
+        evaluate(policy_for(tmp_path / "*"))
+
+
+def test_path_limit_allows_exact_count(tmp_path: Path, monkeypatch) -> None:
+    for name in ("a", "b"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(engine, "MAX_PATHS", 2)
+    assert len(evaluate(policy_for(tmp_path / "*"))[0].evidence) == 2

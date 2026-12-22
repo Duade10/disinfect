@@ -151,8 +151,6 @@ def test_preview_and_explicit_policy_cannot_enforce(setup_agent):
     [
         "protected",
         "outside",
-        "rule_limit",
-        "global_limit",
         "hardlink",
         "parent_symlink",
         "tampered",
@@ -164,11 +162,6 @@ def test_unsafe_actions_fail_closed(setup_agent, reason, tmp_path):
         rule["safety"]["protectedPaths"] = [str(target)]
     elif reason == "outside":
         agent["containment"]["allowedDirectories"] = [str(tmp_path / "other")]
-    elif reason.endswith("limit"):
-        (target.parent / "second").write_bytes(b"sample")
-        if reason == "global_limit":
-            rule["safety"]["maxActionsPerRun"] = 2
-            agent["containment"]["maxActionsPerRun"] = 1
     elif reason == "hardlink":
         os.link(target, tmp_path / "duplicate")
     elif reason == "parent_symlink":
@@ -276,8 +269,93 @@ def test_control_characters_are_escaped_in_tables(setup_agent):
     assert r"two\nlines" in run("quarantine", "list")
 
 
-def test_unrepresentable_file_name_fails_scan_cleanly(setup_agent):
+@pytest.mark.parametrize("obstacle", ["non_utf8", "unreadable", "many", "changing"])
+def test_one_bad_file_does_not_shield_others(setup_agent, monkeypatch, obstacle):
+    run, target, _, _, _ = setup_agent
+    blocked = target.parent / "a-blocked"
+    if obstacle == "non_utf8":
+        with open(os.fsencode(target.parent) + b"/bad-\xff", "wb"):
+            pass
+    elif obstacle == "many":
+        for index in range(1001):
+            (target.parent / f"f{index}").touch()
+    else:
+        blocked.touch()
+        original = os.open
+
+        def refuse(path, *args, **kwargs):
+            if path == blocked:
+                raise OSError("Permission denied" if obstacle == "unreadable" else "file changed")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", refuse)
+    status = 1 if obstacle == "many" else 2
+    result = run("scan", "--format", "json", status=status)
+    assert len(result["quarantined"]) == 1 and not target.exists()
+    assert bool(result["errors"]) == (obstacle != "many")
+    if result["errors"]:
+        assert "scan.incomplete" in run("events", "list")
+
+
+@pytest.mark.parametrize("limit", ["rule", "agent"])
+def test_automatic_containment_works_up_to_the_limit(setup_agent, limit):
+    run, target, _, agent, rule = setup_agent
+    rule["safety"]["maxActionsPerRun"] = 2 if limit == "rule" else 5
+    agent["containment"]["maxActionsPerRun"] = 5 if limit == "rule" else 2
+    for name in ("b", "c", "e"):
+        (target.parent / name).write_bytes(b"sample")
+    result = run("scan", "--format", "json", status=2)
+    assert len(result["quarantined"]) == 2 and "2 file(s) left" in result["response_error"]
+    result = run("scan", "--format", "json", status=1)
+    assert len(result["quarantined"]) == 2 and not list(target.parent.iterdir())
+    run("scan")
+
+
+@pytest.mark.parametrize("obstacle", ["hardlink", "protected"])
+def test_unmovable_files_neither_block_nor_consume_the_limit(setup_agent, tmp_path, obstacle):
+    run, target, _, _, rule = setup_agent
+    decoy = target.parent / "a-decoy"
+    decoy.write_bytes(b"sample")
+    if obstacle == "hardlink":
+        os.link(decoy, tmp_path / "link")
+    else:
+        rule["safety"]["protectedPaths"] = [str(decoy)]
+    result = run("scan", "--format", "json", status=2)
+    assert len(result["quarantined"]) == 1 and str(decoy) in result["response_error"]
+    assert decoy.exists() and not target.exists()
+
+
+def test_approval_over_the_limit_moves_nothing(setup_agent):
+    run, target, _, agent, _ = setup_agent
+    agent["agent"]["mode"] = "approval"
+    (target.parent / "second").write_bytes(b"sample")
+    [finding] = run("scan", "--format", "json", status=1)["findings"]
+    assert "exceeds" in run("quarantine", "apply", finding["finding_id"], status=2)
+    assert len(list(target.parent.iterdir())) == 2
+
+
+@pytest.mark.parametrize("option", ["audit", "policy"])
+def test_preview_keeps_pending_approval(setup_agent, option):
+    run, target, state, agent, rule = setup_agent
+    agent["agent"]["mode"] = "approval"
+    where = rule["detect"]["all"][0]["where"]
+    del where["sha256.equals"]
+    rule["detect"]["all"][0]["primitive"] = "file"
+    rule["safety"]["requireApproval"] = True
+    [finding] = run("scan", "--format", "json", status=1)["findings"]
+    args = ["--audit"]
+    if option == "policy":
+        args = ["--policy", str(state.parent / "policies.d/test.yaml")]
+    preview = run("scan", *args, "--format", "json", status=1)
+    assert preview["mode"] == preview["findings"][0]["mode"] == "audit"
+    assert preview["findings"][0]["finding_id"] == finding["finding_id"]
+    assert preview["transitions"]["resolved"] == 0 and target.exists()
+    run("quarantine", "apply", finding["finding_id"])
+    assert not target.exists()
+
+
+def test_unrepresentable_file_name_is_reported(setup_agent):
     run, target, _, _, _ = setup_agent
     os.rename(target, os.fsencode(target.parent) + b"/bad-\xff")
     assert "non-UTF-8" in run("scan", status=2)
-    assert "scan.failed" in run("events", "list")
+    assert "scan.incomplete" in run("events", "list")

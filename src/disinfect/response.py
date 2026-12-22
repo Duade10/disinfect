@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import stat
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,10 +51,15 @@ def _move(src: int, name: str, dst: int, target: str) -> None:
         raise OSError(code, os.strerror(code), target)
 
 
-def _verify(directory: int, name: str, expected: str) -> os.stat_result:
+def _require_single_file(directory: int, name: str) -> os.stat_result:
     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ResponseError("requires a regular file with a single link")
+    return info
+
+
+def _verify(directory: int, name: str, expected: str) -> os.stat_result:
+    info = _require_single_file(directory, name)
     fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     try:
         digest, _ = read_regular(fd, info)
@@ -109,6 +115,7 @@ class Responder:
             raise ResponseError("audit mode does not permit file changes")
         self.store = store
         self.config = config
+        self.errors: list[str] = []
         self.vault = store.path.parent / "quarantine"
         self.protected = [
             config_path.resolve(),
@@ -156,7 +163,9 @@ class Responder:
                 or policy.metadata.version != old["policy_version"]
             ):
                 continue
-            for finding in evaluate(policy, global_mode=self.config.agent.mode):
+            # Unreadable neighbors must not block an approval. The evidence of
+            # the approved files still has to match exactly.
+            for finding in evaluate(policy, global_mode=self.config.agent.mode, errors=[]):
                 if (
                     finding.finding_id == finding_id
                     and finding.mode == "approval"
@@ -168,36 +177,72 @@ class Responder:
                     return self.quarantine([finding], [policy])
         raise ResponseError("finding, evidence or policy changed; scan again")
 
-    def quarantine(self, findings: list[Finding], policies: list[PolicyTemplate]) -> Iterator[str]:
+    def quarantine(
+        self, findings: list[Finding], policies: list[PolicyTemplate], *, partial: bool = False
+    ) -> Iterator[str]:
+        """Isolate matched files, yielding IDs and collecting per-file failures in errors.
+
+        An approval covers a whole finding, so refusals and limits are checked before any
+        move. Automatic containment is partial: extra or unmovable files must not shield
+        the rest, so it moves what it can up to each limit.
+        """
         rules = {(p.metadata.id, r.id): r for p in policies for r in p.rules}
+        agent_limit = self.config.containment.maxActionsPerRun
         targets = {}
+        refused = set()
         for finding in findings:
-            rule = rules[finding.policy_id, finding.rule_id]
+            key = finding.policy_id, finding.rule_id
+            rule = rules[key]
             if finding.mode not in {"approval", "enforce"} or not finding.proposed_actions:
                 raise ResponseError("finding does not request containment")
-            if len(finding.evidence) > rule.safety.maxActionsPerRun:
+            if not partial and len(finding.evidence) > rule.safety.maxActionsPerRun:
                 raise ResponseError(f"{rule.id}: exceeds maxActionsPerRun")
             for fact in finding.evidence:
                 path = Path(fact.path)
-                self._check_path(path, rule.safety.protectedPaths)
-                if not fact.sha256 or fact.type != "file":
-                    raise ResponseError(f"no regular file digest: {path}")
-                targets.setdefault(path, (finding.finding_id, fact.sha256))
-        if len(targets) > self.config.containment.maxActionsPerRun:
-            raise ResponseError("exceeds agent maxActionsPerRun")
-        with self._vault() as vault:
-            for path, (finding_id, digest) in targets.items():
-                with _directory(path.parent) as parent:
-                    item_id = self.store.begin_quarantine(finding_id, str(path), digest)
-                    try:
-                        _isolate(parent, path.name, vault, item_id, digest)
-                    except (ResponseError, OSError) as exc:
-                        self.store.transition_quarantine(
-                            item_id, "moving", "failed", error=str(exc)
-                        )
+                try:
+                    self._check_path(path, rule.safety.protectedPaths)
+                    if not fact.sha256 or fact.type != "file":
+                        raise ResponseError(f"no regular file digest: {path}")
+                except ResponseError as exc:
+                    if not partial:
                         raise
-                    self.store.transition_quarantine(item_id, "moving", "quarantined")
-                    yield item_id
+                    # One rule's protection wins over any other rule's match.
+                    refused.add(path)
+                    self.errors.append(str(exc))
+                    continue
+                targets.setdefault(path, (key, finding.finding_id, fact.sha256))
+        if not partial and len(targets) > agent_limit:
+            raise ResponseError("exceeds agent maxActionsPerRun")
+        moved = Counter()
+        deferred = 0
+        with self._vault() as vault:
+            for path, (key, finding_id, digest) in targets.items():
+                if path in refused:
+                    continue
+                if moved.total() >= agent_limit or moved[key] >= rules[key].safety.maxActionsPerRun:
+                    deferred += 1
+                    continue
+                try:
+                    with _directory(path.parent) as parent:
+                        _require_single_file(parent, path.name)
+                        item_id = self.store.begin_quarantine(finding_id, str(path), digest)
+                        try:
+                            _isolate(parent, path.name, vault, item_id, digest)
+                        except (ResponseError, OSError) as exc:
+                            self.store.transition_quarantine(
+                                item_id, "moving", "failed", error=str(exc)
+                            )
+                            raise
+                except (ResponseError, OSError) as exc:
+                    self.errors.append(f"{path}: {exc}")
+                    continue
+                self.store.transition_quarantine(item_id, "moving", "quarantined")
+                moved[key] += 1
+                yield item_id
+        if deferred:
+            self.errors.append(
+                f"maxActionsPerRun reached; {deferred} file(s) left for a later scan"
+            )
 
     def recover(
         self, item_id: str, *, source: Path | None = None, sha256: str | None = None

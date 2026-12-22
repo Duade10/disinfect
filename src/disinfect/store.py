@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,9 +14,10 @@ from typing import Any
 from uuid import uuid4
 
 from .events import make_event, verify_event
-from .models import Finding
+from .models import CollectionError, Finding
 
 SCHEMA_VERSION = 1
+MAX_EVENT_ERRORS = 100
 
 
 class StateError(ValueError):
@@ -258,6 +259,7 @@ class StateStore(AbstractContextManager["StateStore"]):
         policy_ids: list[str],
         findings: list[Finding],
         *,
+        errors: Sequence[CollectionError] = (),
         time: str | None = None,
     ) -> dict[str, int]:
         observed_at = time or utc_now()
@@ -344,15 +346,26 @@ class StateStore(AbstractContextManager["StateStore"]):
                     time=observed_at,
                 )
 
+            failures: dict[tuple[str, str], set[str]] = {}
+            for error in errors:
+                failures.setdefault((error.policy_id, error.rule_id), set()).add(error.scope)
+
             if policy_ids:
                 placeholders = ",".join("?" for _ in policy_ids)
                 candidates = self.connection.execute(
-                    f"SELECT finding_id, policy_id, rule_id FROM findings "
+                    f"SELECT finding_id, policy_id, rule_id, evidence_json FROM findings "
                     f"WHERE status = 'open' AND policy_id IN ({placeholders})",
                     policy_ids,
                 ).fetchall()
                 for row in candidates:
                     if row["finding_id"] in active_ids:
+                        continue
+                    failed = failures.get((row["policy_id"], row["rule_id"]))
+                    if failed and any(
+                        str(scope) in failed
+                        for fact in json.loads(row["evidence_json"])
+                        for scope in (Path(fact["path"]), *Path(fact["path"]).parents)
+                    ):
                         continue
                     counts["resolved"] += 1
                     self.connection.execute(
@@ -380,6 +393,17 @@ class StateStore(AbstractContextManager["StateStore"]):
                 """,
                 (observed_at, len(findings), scan_id),
             )
+            if errors:
+                self.append_event(
+                    "scan.incomplete",
+                    {
+                        "scan_id": scan_id,
+                        "errors_count": len(errors),
+                        # An upload directory can produce any number of errors.
+                        "errors": [error.as_dict() for error in errors[:MAX_EVENT_ERRORS]],
+                    },
+                    time=observed_at,
+                )
             self.append_event(
                 "scan.completed",
                 {"scan_id": scan_id, "findings_count": len(findings), **counts},
